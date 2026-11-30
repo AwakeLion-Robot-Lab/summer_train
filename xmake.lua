@@ -268,6 +268,15 @@ target_end()
 -- ---------------------------------------------------------------------------
 
 local standalone_tests = {
+    armor_filter_latency_smoke = {
+        includes = {"include", "include/armor", "/usr/include/eigen3"},
+        opencv = {"opencv_core"},
+    },
+    rune_refinement_smoke = {
+        files = {"src/rune/f2-building/contour_refiner.cpp", "tools/geometry/*.cpp"},
+        includes = {"include", "tools", "/usr/include/eigen3"},
+        opencv = {"opencv_core", "opencv_imgproc", "opencv_calib3d"},
+    },
     rune_zero_copy_smoke = {
         files = {"src/rune/f1-observation/detection.cpp", "src/rune/f1-observation/reobservation.cpp"},
         includes = {"include", "include/armor", "/usr/include/eigen3"},

@@ -215,17 +215,20 @@ public:
     MatrixX1 delta_iter = MatrixX1::Zero();
     MatrixXX p_iter = P_delta_;  // 迭代中不更新
     Eigen::MatrixXd k_matrix(N_X, total_dim);
+    LinearizationStates states;
+    LinearizationWorkspace workspace;
+    Eigen::VectorXd rk;
+    Eigen::MatrixXd rk_cov;
+    Eigen::MatrixXd hk;
 
     for (int iter = 0; iter < iteration_num_; ++iter) {
       // 每轮在当前迭代点 x̌ ⊞ δ_iter 重新线性化。
+      prepareLinearization(delta_iter, states);
       int offset = 0;
       for (const auto & obs : obs_list) {
         const int d = obs->dim();
 
-        Eigen::VectorXd rk;
-        Eigen::MatrixXd rk_cov;
-        Eigen::MatrixXd hk;
-        linearize(*obs, delta_iter, rk, rk_cov, hk);
+        linearize(*obs, states, workspace, rk, rk_cov, hk);
 
         h_matrix.block(offset, 0, d, N_X) = hk;
         residual.segment(offset, d) = rk;
@@ -274,7 +277,10 @@ public:
   {
     Eigen::MatrixXd r_cov;
     Eigen::MatrixXd h;
-    linearize(obs, MatrixX1::Zero(), residual, r_cov, h);
+    LinearizationStates states;
+    LinearizationWorkspace workspace;
+    prepareLinearization(MatrixX1::Zero(), states);
+    linearize(obs, states, workspace, residual, r_cov, h);
     covariance = h * P_delta_ * h.transpose() + r_cov;
   }
 
@@ -286,46 +292,59 @@ public:
   }
 
 private:
+  static constexpr double kDifferenceStep = 1e-6;
+
+  struct LinearizationStates {
+    Eigen::VectorXd nominal;
+    std::array<Eigen::VectorXd, N_X> plus;
+    std::array<Eigen::VectorXd, N_X> minus;
+  };
+
+  struct LinearizationWorkspace {
+    Eigen::VectorXd predicted, plus, minus, residual_plus, residual_minus;
+    Eigen::MatrixXd ignored_covariance;
+  };
+
+  void prepareLinearization(const MatrixX1& delta, LinearizationStates& states) const
+  {
+    MatrixX1 state = x_nominal_;
+    inject_state_(delta, state);
+    states.nominal = state;
+    // 扰动只依赖当前迭代状态，同一轮的所有观测共用这些结果。
+    for (int i = 0; i < N_X; ++i) {
+      MatrixX1 delta_plus = delta, delta_minus = delta;
+      delta_plus[i] += kDifferenceStep;
+      delta_minus[i] -= kDifferenceStep;
+      state = x_nominal_;
+      inject_state_(delta_plus, state);
+      states.plus[i] = state;
+      state = x_nominal_;
+      inject_state_(delta_minus, state);
+      states.minus[i] = state;
+    }
+  }
+
   // 在 x̌ ⊞ delta 处求一个观测的残差、R 和 H。H 用中心差分，三处关键：
   //   扰动加在 δ 上再 ⊞ 进去，求出的才是 ∂z/∂δ，与 P 同一坐标系；
   //   差的是 residual 而不是 z_pred，观测若带角度这类缠绕分量，归一化才进得到
   //   导数里，否则预测值分居 ±π 两侧时会差出一个 2π 的假梯度；
   //   末尾取负，因为 r = z - ẑ，所以 -∂r/∂δ = ∂ẑ/∂δ = H。
   void linearize(
-    const ObsBase & obs, const MatrixX1 & delta, Eigen::VectorXd & residual,
+    const ObsBase & obs, const LinearizationStates & states,
+    LinearizationWorkspace & workspace, Eigen::VectorXd & residual,
     Eigen::MatrixXd & r_cov, Eigen::MatrixXd & h) const
   {
-    MatrixX1 x_eval = x_nominal_;
-    inject_state_(delta, x_eval);
-    Eigen::VectorXd z_pred;
-    obs.predict(x_eval, z_pred);
-    obs.residualAndR(z_pred, residual, r_cov);
+    obs.predict(states.nominal, workspace.predicted);
+    obs.residualAndR(workspace.predicted, residual, r_cov);
 
-    constexpr double kEps = 1e-6;
     h.resize(obs.dim(), N_X);
     for (int i = 0; i < N_X; ++i) {
-      MatrixX1 delta_plus = delta;
-      MatrixX1 delta_minus = delta;
-      delta_plus[i] += kEps;
-      delta_minus[i] -= kEps;
+      obs.predict(states.plus[i], workspace.plus);
+      obs.predict(states.minus[i], workspace.minus);
+      obs.residualAndR(workspace.plus, workspace.residual_plus, workspace.ignored_covariance);
+      obs.residualAndR(workspace.minus, workspace.residual_minus, workspace.ignored_covariance);
 
-      MatrixX1 x_plus = x_nominal_;
-      MatrixX1 x_minus = x_nominal_;
-      inject_state_(delta_plus, x_plus);
-      inject_state_(delta_minus, x_minus);
-
-      Eigen::VectorXd z_plus;
-      Eigen::VectorXd z_minus;
-      obs.predict(x_plus, z_plus);
-      obs.predict(x_minus, z_minus);
-
-      Eigen::VectorXd residual_plus;
-      Eigen::VectorXd residual_minus;
-      Eigen::MatrixXd ignored;
-      obs.residualAndR(z_plus, residual_plus, ignored);
-      obs.residualAndR(z_minus, residual_minus, ignored);
-
-      h.col(i) = -(residual_plus - residual_minus) / (2.0 * kEps);
+      h.col(i) = -(workspace.residual_plus - workspace.residual_minus) / (2.0 * kDifferenceStep);
     }
   }
 
