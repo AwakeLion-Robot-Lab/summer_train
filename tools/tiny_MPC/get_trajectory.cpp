@@ -61,6 +61,8 @@ bool setPlateRegion(TinyMpcReference& reference, std::size_t index,
   request.gravity = config.gravity;
   request.enable_air_resistance = config.enable_air_resistance;
   request.linear_drag_coefficient = config.linear_drag_coefficient;
+  request.quadratic_drag_coefficient = config.quadratic_drag_coefficient;
+  request.muzzle_offset_barrel = config.muzzle_offset_barrel;
   request.target_position_barrel = candidate.aim.position_world + transform.translation();
   const auto derivative = BallisticSolver{}.positionJacobian(request, candidate.ballistic);
   if (derivative.valid) {
@@ -82,6 +84,25 @@ bool setPlateRegion(TinyMpcReference& reference, std::size_t index,
   region.center = Eigen::Vector2d{reference.yaw.angle[index], reference.pitch.angle[index]}
     - region.jacobian * candidate.aim.offset;
   return region.center.allFinite() && region.jacobian.allFinite();
+}
+
+void differentiateAxis(
+  const std::array<double, kTinyMpcHorizon>& angle,
+  std::array<double, kTinyMpcHorizon>& velocity,
+  std::size_t horizon,
+  bool yaw) noexcept
+{
+  if (horizon < 2) return;
+  const auto delta = [yaw](double right, double left) noexcept {
+    return yaw ? normalizeAngle(right - left) : right - left;
+  };
+  velocity[0] = delta(angle[1], angle[0]) / kTinyMpcStepSeconds;
+  for (std::size_t index = 1; index + 1 < horizon; ++index) {
+    velocity[index] = delta(angle[index + 1], angle[index - 1])
+                      / (2.0 * kTinyMpcStepSeconds);
+  }
+  velocity[horizon - 1] =
+    delta(angle[horizon - 1], angle[horizon - 2]) / kTinyMpcStepSeconds;
 }
 
 }  // namespace
@@ -109,51 +130,63 @@ TinyMpcReference buildTinyMpcReference(
   reference.yaw_origin = direct_plan.yaw;
   reference.optimize_in_plate = config.in_plate_aim.enable
     && config.in_plate_aim.mode == InPlateAimMode::Mpc;
-  std::array<double, kTinyMpcHorizon> raw_yaw{};
-  int reference_armor_id = direct_plan.armor_id;
-  InPlateAimState rollout_state = direct_plan.aim_query_state;
-  std::optional<ArmorCandidate> previous_candidate;
+  const bool closed_loop = config.mpc_closed_loop;
+  reference.horizon = closed_loop ? kTinyMpcFutureHorizon : kTinyMpcHorizon;
+  reference.control_index = closed_loop ? 0 : kTinyMpcControlIndex;
+  reference.use_initial_state = closed_loop;
+  reference.initial_angle_weight = closed_loop ? config.mpc_initial_angle_weight : 0.0;
+  reference.initial_velocity_weight = closed_loop ? config.mpc_initial_velocity_weight : 0.0;
 
-  for (std::size_t index = 0; index < kTinyMpcHorizon; ++index) {
+  const TimePoint base_fire_time = direct_plan.armor_geometry_valid
+    ? direct_plan.fire_time : addSeconds(direct_plan.impact_time, -direct_plan.fly_time);
+  std::array<double, kTinyMpcHorizon> raw_yaw{};
+
+  const auto sampleStep = [&](
+      std::size_t index,
+      int& reference_armor_id,
+      InPlateAimState& rollout_state,
+      std::optional<ArmorCandidate>& previous_candidate,
+      int switch_step_sign) -> bool {
     const double offset =
-      (static_cast<double>(index) - static_cast<double>(kTinyMpcControlIndex))
+      (static_cast<double>(index) - static_cast<double>(reference.control_index))
       * kTinyMpcStepSeconds;
-    // 每个采样点对应一个发射时刻，独立迭代飞行时间；中心点与直瞄完全同源。
-    const TimePoint base_fire_time = direct_plan.armor_geometry_valid
-      ? direct_plan.fire_time : addSeconds(direct_plan.impact_time, -direct_plan.fly_time);
     const TimePoint sample_fire_time = addSeconds(base_fire_time, offset);
     auto sample_target = target;
     if (sample_fire_time < target.timestamp) {
       const auto rewound = predictAt(predictor, target, sample_fire_time);
-      if (!rewound.valid) return reference;
+      if (!rewound.valid) return false;
       sample_target = rewound.predicted_vehicle;
     }
-    const InPlateAimState& query_state = index > kTinyMpcControlIndex
+    const bool is_future = index > reference.control_index;
+    const InPlateAimState& query_state = is_future
       ? rollout_state : direct_plan.aim_query_state;
     auto sample_robot = robot_state;
-    if (index > kTinyMpcControlIndex) {
+    if (is_future) {
       sample_robot.rpy.yaw = normalizeAngle(robot_state.rpy.yaw
         + direct_plan.aim_query_state.gun_yaw_rate * offset);
+      sample_robot.rpy.pitch = robot_state.rpy.pitch
+        - direct_plan.aim_query_state.gun_pitch_rate * offset;
     }
     auto candidates = generateArmorCandidates(
       sample_target, sample_robot, context, sample_fire_time,
       query_state, reference_armor_id, std::nullopt,
-      reference.optimize_in_plate && previous_candidate && index != kTinyMpcControlIndex
+      reference.optimize_in_plate && previous_candidate && index != reference.control_index
         ? &*previous_candidate : nullptr);
-    if (!candidates || candidates->empty()) return reference;
+    if (!candidates || candidates->empty()) return false;
     ArmorCandidate selected = candidates->front();
     const bool rotating = selected.aim.direction != 0;
     const bool leaving_window = !selected.within_selection_window
-      && (!rotating || selected.phase_angle > 0.0);
-    if (index > kTinyMpcControlIndex && (!selected.valid || leaving_window)) {
-      // 未来采样按固定窗口预测接替板，仅改变本次参考的局部板号，绝不更新 Planner。
+      && (!rotating || (switch_step_sign > 0 ? selected.phase_angle > 0.0 : selected.phase_angle < 0.0));
+    if (switch_step_sign != 0 && (!selected.valid || leaving_window)) {
+      // 按时间推进方向预测接替板（未来取后继，居中模式历史段取前驱），绝不更新 Planner 状态。
       candidates = generateArmorCandidates(sample_target, sample_robot, context,
         sample_fire_time, query_state, std::nullopt, std::nullopt,
         reference.optimize_in_plate ? &selected : nullptr);
-      if (!candidates) return reference;
+      if (!candidates) return false;
       const ArmorCandidate* next = nullptr;
       if (rotating) {
-        const int next_id = nextArmorInRotation(reference_armor_id, target.armor_count, selected.aim.direction);
+        const int next_id = nextArmorInRotation(
+          reference_armor_id, target.armor_count, switch_step_sign * selected.aim.direction);
         const auto cyclic_next = std::find_if(candidates->begin(), candidates->end(),
           [next_id](const ArmorCandidate& candidate) {
             return candidate.armor.armor_id == next_id && candidate.valid;
@@ -173,7 +206,7 @@ TinyMpcReference buildTinyMpcReference(
         reference_armor_id = selected.armor.armor_id;
       }
     }
-    if (!selected.valid) return reference;
+    if (!selected.valid) return false;
     previous_candidate = selected;
     const auto& ballistic = selected.ballistic;
 
@@ -181,8 +214,10 @@ TinyMpcReference buildTinyMpcReference(
     reference.in_plate_aim[index] = selected.aim;
     reference.impact_time[index] = selected.impact_time;
     if (reference.optimize_in_plate
-        && !setPlateRegion(reference, index, selected, robot_state, T_barrel_world, config)) return {};
-    if (index >= kTinyMpcControlIndex) {
+        && !setPlateRegion(reference, index, selected, robot_state, T_barrel_world, config)) {
+      return false;
+    }
+    if (index >= reference.control_index) {
       // 仅提交到本次参考的局部副本，每个未来采样推进一次，候选/弹道迭代只读。
       rollout_state.robot_id = target.robot_id;
       rollout_state.armor_id = selected.armor.armor_id;
@@ -194,30 +229,62 @@ TinyMpcReference buildTinyMpcReference(
     }
     raw_yaw[index] = ballistic.yaw;
     reference.pitch.angle[index] = ballistic.pitch;
+    return true;
+  };
+
+  // 先从控制点正向生成未来段；居中模式下再从控制点反向生成历史段，避免早期帧锁在车背面。
+  int forward_armor_id = direct_plan.armor_id;
+  InPlateAimState forward_rollout = direct_plan.aim_query_state;
+  std::optional<ArmorCandidate> forward_previous;
+  std::optional<ArmorCandidate> center_candidate;
+  for (std::size_t index = reference.control_index; index < reference.horizon; ++index) {
+    const int switch_sign = index > reference.control_index ? 1 : 0;
+    if (!sampleStep(index, forward_armor_id, forward_rollout, forward_previous, switch_sign)) {
+      return TinyMpcReference{};
+    }
+    if (index == reference.control_index) {
+      center_candidate = forward_previous;
+    }
+  }
+  if (reference.control_index > 0) {
+    int backward_armor_id = direct_plan.armor_id;
+    InPlateAimState backward_rollout = direct_plan.aim_query_state;
+    std::optional<ArmorCandidate> backward_previous = center_candidate;
+    for (std::size_t index = reference.control_index; index-- > 0;) {
+      if (!sampleStep(index, backward_armor_id, backward_rollout, backward_previous, -1)) {
+        return TinyMpcReference{};
+      }
+    }
   }
 
   reference.yaw_origin = direct_plan.yaw;
-  for (std::size_t index = 0; index < kTinyMpcHorizon; ++index) {
+  for (std::size_t index = 0; index < reference.horizon; ++index) {
     reference.yaw.angle[index] = normalizeAngle(
       raw_yaw[index] - reference.yaw_origin);
   }
+  differentiateAxis(reference.yaw.angle, reference.yaw.angular_velocity, reference.horizon, true);
+  differentiateAxis(reference.pitch.angle, reference.pitch.angular_velocity, reference.horizon, false);
 
-  const auto differentiate = [](const auto& angle, auto& velocity, bool yaw) {
-    const auto delta = [yaw](double right, double left) {
-      return yaw ? normalizeAngle(right - left) : right - left;
-    };
-    velocity.front() =
-      delta(angle[1], angle[0]) / kTinyMpcStepSeconds;
-    for (std::size_t index = 1; index + 1 < kTinyMpcHorizon; ++index) {
-      velocity[index] = delta(angle[index + 1], angle[index - 1])
-                        / (2.0 * kTinyMpcStepSeconds);
-    }
-    velocity.back() =
-      delta(angle.back(), angle[kTinyMpcHorizon - 2])
-      / kTinyMpcStepSeconds;
-  };
-  differentiate(reference.yaw.angle, reference.yaw.angular_velocity, true);
-  differentiate(reference.pitch.angle, reference.pitch.angular_velocity, false);
+  if (closed_loop) {
+    // 软锚定到当前实测云台角及平滑角速度，并将锚点夹紧在参考首端附近，
+    // 保证板内顺着云台方向选近缘，大偏差切板或静态回放时不被拖出板面。
+    constexpr double kMaxInitialAngleErrorRad = 0.10;
+    const double yaw_anchor = std::isfinite(robot_state.rpy.yaw)
+      ? std::clamp(normalizeAngle(robot_state.rpy.yaw - reference.yaw_origin),
+                   -kMaxInitialAngleErrorRad, kMaxInitialAngleErrorRad)
+      : reference.yaw.angle[0];
+    const double pitch_anchor = std::isfinite(robot_state.rpy.pitch)
+      ? reference.pitch.angle[0] + std::clamp(
+          (-robot_state.rpy.pitch) - reference.pitch.angle[0],
+          -kMaxInitialAngleErrorRad, kMaxInitialAngleErrorRad)
+      : reference.pitch.angle[0];
+    const double yaw_rate_anchor = std::isfinite(direct_plan.aim_query_state.gun_yaw_rate)
+      ? direct_plan.aim_query_state.gun_yaw_rate : reference.yaw.angular_velocity[0];
+    const double pitch_rate_anchor = std::isfinite(direct_plan.aim_query_state.gun_pitch_rate)
+      ? direct_plan.aim_query_state.gun_pitch_rate : reference.pitch.angular_velocity[0];
+    reference.initial_yaw_state = {yaw_anchor, yaw_rate_anchor};
+    reference.initial_pitch_state = {pitch_anchor, pitch_rate_anchor};
+  }
 
   reference.valid = true;
   return reference;
@@ -229,13 +296,18 @@ bool refineTinyMpcPlateReference(
   const L1Sensor::RobotState& robot_state,
   const Eigen::Isometry3d& T_barrel_world, const PlannerConfig& config)
 {
-  if (!reference.valid || !reference.optimize_in_plate || !solution.valid) return false;
+  if (!reference.valid || !reference.optimize_in_plate || !solution.valid
+      || reference.horizon < 2 || reference.horizon > kTinyMpcHorizon
+      || reference.control_index >= reference.horizon) return false;
   PlannerContext context;
   context.config = config;
   context.T_barrel_world = T_barrel_world;
-  for (std::size_t k = 0; k < kTinyMpcHorizon; ++k) {
-    const TimePoint fire_time = addSeconds(direct_plan.fire_time,
-      (static_cast<double>(k) - kTinyMpcControlIndex) * kTinyMpcStepSeconds);
+  const TimePoint base_fire_time = direct_plan.armor_geometry_valid
+    ? direct_plan.fire_time : addSeconds(direct_plan.impact_time, -direct_plan.fly_time);
+  for (std::size_t k = 0; k < reference.horizon; ++k) {
+    const TimePoint fire_time = addSeconds(base_fire_time,
+      (static_cast<double>(k) - static_cast<double>(reference.control_index))
+        * kTinyMpcStepSeconds);
     auto sample_target = target;
     if (fire_time < target.timestamp) {
       const auto rewound = predictAt(Predictor{}, target, fire_time);
@@ -253,6 +325,8 @@ bool refineTinyMpcPlateReference(
     if (!candidates || candidates->empty() || !candidates->front().valid
         || !setPlateRegion(reference, k, candidates->front(), robot_state, T_barrel_world, config)) return false;
   }
+  differentiateAxis(reference.yaw.angle, reference.yaw.angular_velocity, reference.horizon, true);
+  differentiateAxis(reference.pitch.angle, reference.pitch.angular_velocity, reference.horizon, false);
   return true;
 }
 

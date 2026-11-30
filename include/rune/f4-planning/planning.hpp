@@ -14,6 +14,8 @@ struct PlanningConfig {
   double max_pitch_error_rad{0.01};
   bool enable_air_resistance{false};
   double linear_drag_coefficient{0.0};
+  double quadratic_drag_coefficient{0.0};
+  Eigen::Vector3d muzzle_offset_barrel{Eigen::Vector3d::Zero()};
   double small_warmup_s{3.0};
   double big_warmup_s{6.0};
   double inactive_timeout_s{0.1};

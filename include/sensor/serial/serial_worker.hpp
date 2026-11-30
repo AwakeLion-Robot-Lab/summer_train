@@ -143,6 +143,7 @@ private:
   mutable std::atomic<std::uint64_t> pose_after_history_count_{0};
 
   mutable std::mutex command_mutex_;
+  std::condition_variable tx_cv_;
   SerialCommand latest_command_;
   std::chrono::steady_clock::time_point last_command_update_{};
   bool has_command_ = false;

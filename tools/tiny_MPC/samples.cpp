@@ -29,18 +29,21 @@ std::vector<AimSample> makeTinyMpcSamples(
   TimePoint first_execute_time)
 {
   std::vector<AimSample> samples;
-  if (!reference.valid || !solution.valid) {
+  if (!reference.valid || !solution.valid
+      || reference.horizon < 2
+      || reference.horizon > kTinyMpcHorizon
+      || reference.control_index >= reference.horizon) {
     return samples;
   }
 
-  samples.reserve(kTinyMpcHorizon - kTinyMpcControlIndex);
-  for (std::size_t index = kTinyMpcControlIndex;
-       index < kTinyMpcHorizon;
+  samples.reserve(reference.horizon - reference.control_index);
+  for (std::size_t index = reference.control_index;
+       index < reference.horizon;
        ++index) {
     AimSample sample;
     sample.execute_time = addSeconds(
       first_execute_time,
-      static_cast<double>(index - kTinyMpcControlIndex)
+      static_cast<double>(index - reference.control_index)
         * kTinyMpcStepSeconds);
     sample.yaw = normalizeAngle(
       reference.yaw_origin + solution.yaw.angle[index]);
@@ -57,6 +60,15 @@ std::vector<AimSample> makeTinyMpcSamples(
       sample.pitch_jerk =
         (solution.pitch.acceleration[index]
          - solution.pitch.acceleration[index - 1])
+        / kTinyMpcStepSeconds;
+    } else if (index + 1 < reference.horizon) {
+      sample.yaw_jerk =
+        (solution.yaw.acceleration[index + 1]
+         - solution.yaw.acceleration[index])
+        / kTinyMpcStepSeconds;
+      sample.pitch_jerk =
+        (solution.pitch.acceleration[index + 1]
+         - solution.pitch.acceleration[index])
         / kTinyMpcStepSeconds;
     }
     if (!std::isfinite(sample.yaw) || !std::isfinite(sample.pitch)

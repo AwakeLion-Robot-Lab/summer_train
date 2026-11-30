@@ -4,6 +4,7 @@
 #include "l2_estimation/armor/vehicle_model.hpp"
 #include "l2_estimation/target_state.hpp"
 #include "l3_planning/types.hpp"
+#include "l5_telemetry/math.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -64,25 +65,24 @@ constexpr double kPi = 3.14159265358979323846;
   auto predicted = target;
   auto filter = *target.filter_state;
   filter.predict(prediction_time);
-  const Eigen::VectorXd state = filter.ekf_x();
-  if (state.size() != L3Estimation::EskfTarget::kStateSize) {
-    predicted.center.setConstant(std::numeric_limits<double>::quiet_NaN());
-    return predicted;
-  }
-  predicted.center = {state[L3Estimation::XC], state[L3Estimation::YC],
-                      state[L3Estimation::ZC]};
-  predicted.velocity = {state[L3Estimation::VX], state[L3Estimation::VY],
-                        state[L3Estimation::VZ]};
-  predicted.yaw = state[L3Estimation::YAW];
-  predicted.yaw_rate = state[L3Estimation::YAW_RATE];
-  predicted.radius = state[L3Estimation::RADIUS];
+  const auto& raw = filter.rawState();
+  namespace VM = L3Estimation::VehicleModel;
+  const double r1 = std::exp(raw[VM::idx::LOG_R1]);
+  predicted.center = {raw[VM::idx::CX], raw[VM::idx::CY], raw[VM::idx::CZ]};
+  predicted.velocity = {raw[VM::idx::VCX], raw[VM::idx::VCY], raw[VM::idx::VCZ]};
+  predicted.yaw = raw[VM::idx::ROT_Z];
+  predicted.yaw_rate = raw[VM::idx::VYAW];
+  predicted.radius = r1;
+  double r2 = r1;
   if (predicted.armor_count == 4) {
-    predicted.radius_offset = state[9] - state[8];
-    predicted.height_offset = state[10];
+    r2 = std::exp(raw[VM::idx::LOG_R2]);
+    predicted.radius_offset = r2 - r1;
+    predicted.height_offset = raw[VM::idx::HEIGHT];
   } else {
     predicted.radius_offset = 0.0;
     predicted.height_offset = 0.0;
-    predicted.three_armor_height_offsets = {0.0, state[9], state[10]};
+    predicted.three_armor_height_offsets = {
+      0.0, raw[VM::idx::OUTPOST_DZ1], raw[VM::idx::OUTPOST_DZ2]};
   }
   Eigen::Matrix<double, L3Estimation::STATE_DIM,
                 L3Estimation::EskfTarget::kStateSize> jacobian =
@@ -91,10 +91,10 @@ constexpr double kPi = 3.14159265358979323846;
   for (int index = 0; index < 8; ++index) {
     jacobian(index, index) = 1.0;
   }
-  jacobian(L3Estimation::RADIUS, 8) = state[8];
+  jacobian(L3Estimation::RADIUS, 8) = r1;
   if (predicted.armor_count == 4) {
-    jacobian(L3Estimation::RADIUS_OFFSET, 8) = -state[8];
-    jacobian(L3Estimation::RADIUS_OFFSET, 9) = state[9];
+    jacobian(L3Estimation::RADIUS_OFFSET, 8) = -r1;
+    jacobian(L3Estimation::RADIUS_OFFSET, 9) = r2;
     jacobian(L3Estimation::HEIGHT_OFFSET, 10) = 1.0;
   }
   predicted.covariance =
@@ -166,42 +166,50 @@ PredictionResult Predictor::predict(const PredictionRequest& request) const
     return result;
   }
 
-  result.armor_candidates.reserve(
-    static_cast<std::size_t>(result.predicted_vehicle.armor_count));
-
-  // The new L3 filter models the complete SO(3) vehicle pose.  Keep the
-  // Bruce0178 candidate selection/window policy, but feed it armor poses from
-  // that model instead of flattening roll/pitch back into the legacy yaw-only
-  // geometry.  A short deterministic look-ahead supplies the per-armor
-  // velocity used by the existing selector.
-  std::vector<Eigen::Vector4d> filter_armors;
-  std::vector<Eigen::Vector4d> filter_armors_next;
-  constexpr double kVelocitySampleSeconds = 1.0e-3;
-  if (result.predicted_vehicle.filter_state) {
-    filter_armors =
-      result.predicted_vehicle.filter_state->armor_xyza_list();
-    auto next_filter = *result.predicted_vehicle.filter_state;
-    next_filter.predict(kVelocitySampleSeconds);
-    filter_armors_next = next_filter.armor_xyza_list();
+  const int armor_count = result.predicted_vehicle.armor_count;
+  int begin_id = 0;
+  int end_id = armor_count;
+  if (request.only_armor_id) {
+    if (*request.only_armor_id < 0 || *request.only_armor_id >= armor_count) {
+      return result;
+    }
+    begin_id = *request.only_armor_id;
+    end_id = begin_id + 1;
   }
-  const bool use_filter_geometry =
-    filter_armors.size() ==
-      static_cast<std::size_t>(result.predicted_vehicle.armor_count)
-    && filter_armors_next.size() == filter_armors.size();
+  result.armor_candidates.reserve(static_cast<std::size_t>(end_id - begin_id));
 
-  for (int armor_id = 0;
-       armor_id < result.predicted_vehicle.armor_count;
-       ++armor_id) {
+  // The new L3 filter models the complete SO(3) vehicle pose. Compute each armor's
+  // pose once and derive its exact analytical world velocity v_c + (R * omega_body) x (p - c),
+  // avoiding redundant SO(3) copies and 1 ms finite-difference rollouts.
+  const bool use_filter_geometry =
+    result.predicted_vehicle.filter_state.has_value()
+    && result.predicted_vehicle.filter_state->initialized()
+    && result.predicted_vehicle.filter_state->armor_num() == armor_count;
+  Eigen::Matrix3d vehicle_rotation = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d vehicle_center = Eigen::Vector3d::Zero();
+  Eigen::Vector3d vehicle_velocity = Eigen::Vector3d::Zero();
+  Eigen::Vector3d omega_world = Eigen::Vector3d::Zero();
+  if (use_filter_geometry) {
+    namespace VM = L3Estimation::VehicleModel;
+    const auto& filter = *result.predicted_vehicle.filter_state;
+    const auto& raw = filter.rawState();
+    vehicle_rotation = VM::vehicleRotation<double>(raw.data(), filter.name);
+    vehicle_center = {raw[VM::idx::CX], raw[VM::idx::CY], raw[VM::idx::CZ]};
+    vehicle_velocity = {raw[VM::idx::VCX], raw[VM::idx::VCY], raw[VM::idx::VCZ]};
+    const double omega_z = VM::isBase(filter.name) ? 0.0 : raw[VM::idx::VYAW];
+    omega_world = vehicle_rotation.col(2) * omega_z;
+  }
+
+  for (int armor_id = begin_id; armor_id < end_id; ++armor_id) {
     // 四装甲模型中 0/2 与 1/3 分别使用两组半径和高度。
-    const bool second_group =
-      result.predicted_vehicle.armor_count == 4 && armor_id % 2 != 0;
+    const bool second_group = armor_count == 4 && armor_id % 2 != 0;
     const double radius =
       result.predicted_vehicle.radius
       + (second_group ? result.predicted_vehicle.radius_offset : 0.0);
     const double armor_yaw = normalizeAngle(
       result.predicted_vehicle.yaw
       + static_cast<double>(armor_id) * 2.0 * kPi /
-          static_cast<double>(result.predicted_vehicle.armor_count));
+          static_cast<double>(armor_count));
 
     ArmorPose armor;
     armor.robot_id = result.predicted_vehicle.robot_id;
@@ -209,25 +217,25 @@ PredictionResult Predictor::predict(const PredictionRequest& request) const
     armor.armor_type = armorTypeForRobot(armor.robot_id);
 
     if (use_filter_geometry) {
-      const auto index = static_cast<std::size_t>(armor_id);
-      armor.position_world = filter_armors[index].head<3>();
-      armor.velocity_world =
-        (filter_armors_next[index].head<3>() - armor.position_world)
-        / kVelocitySampleSeconds;
-      armor.yaw_world = filter_armors[index].w();
       const auto& filter = *result.predicted_vehicle.filter_state;
-      armor.rotation_world = L3Estimation::VehicleModel::armorPose<double>(
-        filter.rawState().data(), armor_id, filter.armor_num(), filter.name).linear();
+      const auto pose = L3Estimation::VehicleModel::armorPose<double>(
+        filter.rawState().data(), armor_id, armor_count, filter.name);
+      armor.position_world = pose.translation();
+      armor.velocity_world =
+        vehicle_velocity + omega_world.cross(pose.translation() - vehicle_center);
+      armor.rotation_world = pose.linear();
+      armor.yaw_world = L6Telemetry::rotationToYpr(pose.linear()).x();
       armor.timestamp = request.target_time;
       armor.valid = armor.position_world.allFinite()
                     && armor.velocity_world.allFinite()
+                    && armor.rotation_world.allFinite()
                     && std::isfinite(armor.yaw_world);
       result.armor_candidates.push_back(armor);
       continue;
     }
 
     // L3 的 yaw 指向“装甲板到车辆中心”，因此装甲板位置为 center-r*n。
-    const double height_offset = result.predicted_vehicle.armor_count == 3
+    const double height_offset = armor_count == 3
       ? result.predicted_vehicle.three_armor_height_offsets[
           static_cast<std::size_t>(armor_id)]
       : (second_group ? result.predicted_vehicle.height_offset : 0.0);
@@ -253,7 +261,7 @@ PredictionResult Predictor::predict(const PredictionRequest& request) const
   }
 
   result.valid = result.armor_candidates.size() ==
-    static_cast<std::size_t>(result.predicted_vehicle.armor_count);
+    static_cast<std::size_t>(end_id - begin_id);
   for (const auto& armor : result.armor_candidates) {
     result.valid = result.valid && armor.valid;
   }

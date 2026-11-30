@@ -15,10 +15,14 @@ PlanningStage::PlanningStage(PlanningConfig config) : config_(std::move(config))
     if (!std::isfinite(value) || value<=0) throw std::invalid_argument("Invalid rune planning configuration");
   for (double value : {config_.small_warmup_s,config_.big_warmup_s})
     if (!std::isfinite(value) || value<0) throw std::invalid_argument("Invalid rune warmup");
+  const bool has_rune_drag =
+      (std::isfinite(config_.quadratic_drag_coefficient) && config_.quadratic_drag_coefficient > 0) ||
+      (std::isfinite(config_.linear_drag_coefficient) && config_.linear_drag_coefficient > 0);
   if (config_.max_iterations<1 || config_.max_iterations>100 ||
       !std::isfinite(config_.yaw_offset_rad) || !std::isfinite(config_.pitch_offset_rad) ||
-      (config_.enable_air_resistance && (!std::isfinite(config_.linear_drag_coefficient) ||
-                                       config_.linear_drag_coefficient<=0)))
+      !std::isfinite(config_.quadratic_drag_coefficient) || config_.quadratic_drag_coefficient<0 ||
+      !config_.muzzle_offset_barrel.allFinite() ||
+      (config_.enable_air_resistance && !has_rune_drag))
     throw std::invalid_argument("Invalid rune ballistic configuration");
 }
 

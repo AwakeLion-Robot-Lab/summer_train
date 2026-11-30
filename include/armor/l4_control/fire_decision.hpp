@@ -42,11 +42,18 @@ struct FireInput {
   // false 表示实测弹速和配置回退弹速都不可用。
   // 使用有效配置回退值时应传 true，允许继续开火判定。
   bool bullet_speed_valid{true};
+
+  // 是否运行仅用于遥测/叠加显示的非线性实际落点求交；实机无显示/无遥测时可关。
+  bool compute_hit_diagnostics{true};
 };
 
 struct AimTolerance {
-  double yaw{0.0};    // rad
-  double pitch{0.0};  // rad
+  double yaw{0.0};        // rad（当前误差侧生效容差，或中心对称基准）
+  double pitch{0.0};      // rad
+  double yaw_pos{0.0};    // rad（actual_yaw > cmd_yaw 方向可用容差）
+  double yaw_neg{0.0};    // rad（actual_yaw < cmd_yaw 方向可用容差）
+  double pitch_pos{0.0};  // rad（actual_pitch > cmd_pitch 方向可用容差）
+  double pitch_neg{0.0};  // rad（actual_pitch < cmd_pitch 方向可用容差）
   bool valid{false};
 };
 

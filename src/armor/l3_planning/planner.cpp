@@ -174,7 +174,14 @@ AimPlan Planner::plan(
   plan.fire_time = fire_time;
   plan.bullet_speed = robot_state.bullet_speed;
   plan.gravity = config.gravity;
-  plan.drag_coefficient = config.enable_air_resistance ? config.linear_drag_coefficient : 0.0;
+  plan.drag_coefficient = config.enable_air_resistance
+    ? (selected.ballistic.effective_drag_coefficient > 0.0
+         ? selected.ballistic.effective_drag_coefficient
+         : config.linear_drag_coefficient)
+    : 0.0;
+  plan.quadratic_drag_coefficient =
+    config.enable_air_resistance ? config.quadratic_drag_coefficient : 0.0;
+  plan.muzzle_offset_barrel = config.muzzle_offset_barrel;
   const auto& aim_config = config.in_plate_aim;
   // edge_margin 只收缩瞄点运动范围，留下跟随误差余量；开火边界仍是有效受击面。
   // 若这里再次扣除边距，瞄点到达安全边缘后，几毫米跟随误差也会持续禁火。
@@ -189,19 +196,41 @@ AimPlan Planner::plan(
   if (observation_fresh && (aim_state_.robot_id != plan.target_id
       || fire_time > aim_state_.timestamp)) {
     const double dt = std::chrono::duration<double>(robot_state.timestamp - aim_state_.gun_timestamp).count();
-    const double yaw_rate = aim_state_.robot_id == plan.target_id && dt > 1e-6
-      ? std::remainder(robot_state.rpy.yaw - aim_state_.gun_yaw, 2.0 * std::numbers::pi) / dt : 0.0;
+    const double gun_pitch = -robot_state.rpy.pitch;  // 向上为正，与弹道 pitch 同号
+    double yaw_rate = 0.0;
+    double pitch_rate = 0.0;
+    if (aim_state_.robot_id == plan.target_id && dt >= 0.002 && dt <= 0.1) {
+      constexpr double kMaxRate = 15.0;
+      constexpr double kFilterTau = 0.03;  // 一阶低通抑制单帧时间/角度量化差分噪声
+      const double alpha = dt / (kFilterTau + dt);
+      const double raw_yaw_rate = std::clamp(
+        std::remainder(robot_state.rpy.yaw - aim_state_.gun_yaw, 2.0 * std::numbers::pi) / dt,
+        -kMaxRate, kMaxRate);
+      const double raw_pitch_rate = std::clamp(
+        (gun_pitch - aim_state_.gun_pitch) / dt,
+        -kMaxRate, kMaxRate);
+      yaw_rate = (1.0 - alpha) * aim_state_.gun_yaw_rate + alpha * raw_yaw_rate;
+      pitch_rate = (1.0 - alpha) * aim_state_.gun_pitch_rate + alpha * raw_pitch_rate;
+    } else if (aim_state_.robot_id == plan.target_id && dt > 0.0 && dt < 0.002) {
+      yaw_rate = aim_state_.gun_yaw_rate;
+      pitch_rate = aim_state_.gun_pitch_rate;
+    }
     aim_state_.stable_frames = aim_state_.robot_id == plan.target_id ? aim_state_.stable_frames + 1 : 1;
     aim_state_.robot_id = plan.target_id;
     aim_state_.armor_id = plan.armor_id;
     aim_state_.timestamp = fire_time;
-    aim_state_.offset = plan.in_plate_aim.offset;
+    // plan.in_plate_aim.offset 保留真实板内落点偏移供 L5 与遥测使用，跨帧状态按安全限幅钳位。
+    aim_state_.offset = plan.in_plate_aim.offset
+      .cwiseMax(-plan.in_plate_aim.limits)
+      .cwiseMin(plan.in_plate_aim.limits);
     aim_state_.velocity = plan.in_plate_aim.velocity;
     aim_state_.direction = plan.in_plate_aim.direction;
     aim_state_.position_world = plan.in_plate_aim.position_world;
     aim_state_.gun_timestamp = robot_state.timestamp;
     aim_state_.gun_yaw = robot_state.rpy.yaw;
     aim_state_.gun_yaw_rate = yaw_rate;
+    aim_state_.gun_pitch = gun_pitch;
+    aim_state_.gun_pitch_rate = pitch_rate;
   }
 
   return plan;

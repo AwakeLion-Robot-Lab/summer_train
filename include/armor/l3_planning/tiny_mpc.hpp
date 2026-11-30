@@ -14,6 +14,7 @@ namespace L4Planning {
 
 inline constexpr std::size_t kTinyMpcHorizon = 100;
 inline constexpr std::size_t kTinyMpcControlIndex = 50;
+inline constexpr std::size_t kTinyMpcFutureHorizon = 50;
 inline constexpr double kTinyMpcStepSeconds = 0.01;
 
 struct TinyMpcAxisReference {
@@ -39,6 +40,14 @@ struct TinyMpcReference {
   bool optimize_in_plate{false};
   // yaw 以中心瞄准角为原点求解，输出时再加回并归一化。
   double yaw_origin{0.0};
+  // 默认保持 100 点居中窗口与开环首端，兼容 Rune 等既有调用方。
+  std::size_t horizon{kTinyMpcHorizon};
+  std::size_t control_index{kTinyMpcControlIndex};
+  bool use_initial_state{false};
+  Eigen::Vector2d initial_yaw_state{Eigen::Vector2d::Zero()};
+  Eigen::Vector2d initial_pitch_state{Eigen::Vector2d::Zero()};
+  double initial_angle_weight{0.0};
+  double initial_velocity_weight{0.0};
   bool valid{false};
 };
 
@@ -52,6 +61,11 @@ struct TinyMpcAxisConfig {
   int max_iterations{0};
   double primal_tolerance{0.0};
   double dual_tolerance{0.0};
+  std::size_t horizon{kTinyMpcHorizon};
+  bool use_initial_state{false};
+  Eigen::Vector2d initial_state{Eigen::Vector2d::Zero()};
+  double initial_angle_weight{0.0};
+  double initial_velocity_weight{0.0};
 };
 
 struct TinyMpcSolveInfo {
@@ -76,6 +90,17 @@ struct TinyMpcSolution {
   bool valid{false};
 };
 
+struct TinyMpcPlateWarmStart {
+  std::array<Eigen::Vector2d, kTinyMpcHorizon> z{};
+  std::array<Eigen::Vector2d, kTinyMpcHorizon> angle_dual{};
+  std::array<Eigen::Vector2d, kTinyMpcHorizon> slack{};
+  std::array<Eigen::Vector2d, kTinyMpcHorizon> control_dual{};
+  Eigen::Vector2d rho_angle{Eigen::Vector2d::Ones()};
+  double rho_control{1.0};
+  std::size_t horizon{kTinyMpcHorizon};
+  bool valid{false};
+};
+
 // 在板内矩形上作带权角度距离投影，保留 yaw/pitch 耦合。
 [[nodiscard]] Eigen::Vector2d projectTinyMpcPlate(
   const TinyMpcPlateRegion& region,
@@ -83,7 +108,8 @@ struct TinyMpcSolution {
   const Eigen::Vector2d& weights);
 
 [[nodiscard]] TinyMpcSolution solveTinyMpcPlateRegion(
-  const TinyMpcReference& reference, const PlannerConfig& config);
+  const TinyMpcReference& reference, const PlannerConfig& config,
+  TinyMpcPlateWarmStart* warm_start = nullptr);
 
 // 使用固定板内偏移重新迭代命中时刻并线性化；不修改跨帧选板/瞄点状态。
 [[nodiscard]] bool refineTinyMpcPlateReference(
@@ -109,7 +135,8 @@ struct TinyMpcSolution {
 
 [[nodiscard]] TinyMpcSolution solveTinyMpc(
   const TinyMpcReference& reference,
-  const PlannerConfig& config);
+  const PlannerConfig& config,
+  TinyMpcPlateWarmStart* warm_start = nullptr);
 
 // 将第 50 点及其后的求解结果转换为按执行时间排序的 AimSample。
 [[nodiscard]] std::vector<AimSample> makeTinyMpcSamples(

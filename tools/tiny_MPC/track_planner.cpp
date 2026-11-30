@@ -14,6 +14,12 @@ namespace {
 [[nodiscard]] bool validAxisConfig(
   const TinyMpcAxisConfig& config) noexcept
 {
+  const bool valid_init = !config.use_initial_state
+    || (config.initial_state.allFinite()
+        && std::isfinite(config.initial_angle_weight)
+        && config.initial_angle_weight >= 0.0
+        && std::isfinite(config.initial_velocity_weight)
+        && config.initial_velocity_weight >= 0.0);
   return std::isfinite(config.angle_weight)
          && config.angle_weight >= 0.0
          && std::isfinite(config.velocity_weight)
@@ -29,19 +35,23 @@ namespace {
          && std::isfinite(config.primal_tolerance)
          && config.primal_tolerance > 0.0
          && std::isfinite(config.dual_tolerance)
-         && config.dual_tolerance > 0.0;
+         && config.dual_tolerance > 0.0
+         && config.horizon >= 2
+         && config.horizon <= kTinyMpcHorizon
+         && valid_init;
 }
 
 using State = Eigen::Vector2d;
 using StateMatrix = Eigen::Matrix2d;
 using Gain = Eigen::RowVector2d;
 
-constexpr std::size_t kControlCount = kTinyMpcHorizon - 1;
+constexpr std::size_t kMaxControlCount = kTinyMpcHorizon - 1;
 
 [[nodiscard]] bool finiteReference(
-  const TinyMpcAxisReference& reference) noexcept
+  const TinyMpcAxisReference& reference,
+  std::size_t horizon) noexcept
 {
-  for (std::size_t index = 0; index < kTinyMpcHorizon; ++index) {
+  for (std::size_t index = 0; index < horizon; ++index) {
     if (!std::isfinite(reference.angle[index])
         || !std::isfinite(reference.angular_velocity[index])) {
       return false;
@@ -68,24 +78,32 @@ TinyMpcAxisSolution solveTinyMpcAxis(
   if (config.rho == 0.0) {
     config.rho = automaticRho(config);
   }
-  if (!validAxisConfig(config) || !finiteReference(reference)) {
+  if (!validAxisConfig(config) || !finiteReference(reference, config.horizon)) {
     return solution;
   }
 
+  const std::size_t horizon = config.horizon;
+  const std::size_t controls = horizon - 1;
   const StateMatrix A = (StateMatrix() <<
     1.0, kTinyMpcStepSeconds,
     0.0, 1.0).finished();
-  const State B{0.0, kTinyMpcStepSeconds};
+  const State B = config.use_initial_state
+    ? State{0.5 * kTinyMpcStepSeconds * kTinyMpcStepSeconds, kTinyMpcStepSeconds}
+    : State{0.0, kTinyMpcStepSeconds};
   const StateMatrix Q = (StateMatrix() <<
     config.angle_weight, 0.0,
     0.0, config.velocity_weight).finished();
+  const StateMatrix init_q = (StateMatrix() <<
+    config.initial_angle_weight, 0.0,
+    0.0, config.initial_velocity_weight).finished();
+  StateMatrix init_inv = StateMatrix::Identity();
   std::array<StateMatrix, kTinyMpcHorizon> value_hessian{};
-  std::array<Gain, kControlCount> feedback{};
-  std::array<double, kControlCount> inverse_control_hessian{};
+  std::array<Gain, kMaxControlCount> feedback{};
+  std::array<double, kMaxControlCount> inverse_control_hessian{};
   const auto precompute = [&]() {
     const double augmented_r = config.acceleration_weight + config.rho;
-    value_hessian.back() = Q;
-    for (std::size_t reverse = kControlCount; reverse-- > 0;) {
+    value_hessian[horizon - 1] = Q;
+    for (std::size_t reverse = controls; reverse-- > 0;) {
       const StateMatrix& next = value_hessian[reverse + 1];
       const double quu = augmented_r + (B.transpose() * next * B).value();
       if (!std::isfinite(quu) || quu <= 0.0) {
@@ -98,26 +116,35 @@ TinyMpcAxisSolution solveTinyMpcAxis(
       value_hessian[reverse] =
         Q + A.transpose() * next * closed_loop;
     }
+    if (config.use_initial_state) {
+      const StateMatrix init_mat = value_hessian[0] + init_q;
+      const double det = init_mat.determinant();
+      if (!init_mat.allFinite() || !std::isfinite(det) || det <= 1e-12) {
+        return false;
+      }
+      init_inv = init_mat.inverse();
+    }
     return true;
   };
   if (!precompute()) {
     return solution;
   }
 
-  std::array<double, kControlCount> slack{};
-  std::array<double, kControlCount> previous_slack{};
-  std::array<double, kControlCount> dual{};
-  std::array<double, kControlCount> dynamics_control{};
-  std::array<double, kControlCount> feedforward{};
+  std::array<double, kMaxControlCount> slack{};
+  std::array<double, kMaxControlCount> previous_slack{};
+  std::array<double, kMaxControlCount> dual{};
+  std::array<double, kMaxControlCount> dynamics_control{};
+  std::array<double, kMaxControlCount> feedforward{};
   std::array<State, kTinyMpcHorizon> dynamics_state{};
   std::array<State, kTinyMpcHorizon> value_gradient{};
+  State final_x0{reference.angle[0], reference.angular_velocity[0]};
 
   double primal_residual = std::numeric_limits<double>::infinity();
   double dual_residual = std::numeric_limits<double>::infinity();
   for (int iteration = 1; iteration <= config.max_iterations; ++iteration) {
-    value_gradient.back() = -Q * State{
-      reference.angle.back(), reference.angular_velocity.back()};
-    for (std::size_t reverse = kControlCount; reverse-- > 0;) {
+    value_gradient[horizon - 1] = -Q * State{
+      reference.angle[horizon - 1], reference.angular_velocity[horizon - 1]};
+    for (std::size_t reverse = controls; reverse-- > 0;) {
       const double control_linear =
         config.rho * (dual[reverse] - slack[reverse]);
       feedforward[reverse] = inverse_control_hessian[reverse]
@@ -130,9 +157,11 @@ TinyMpcAxisSolution solveTinyMpcAxis(
         - feedback[reverse].transpose() * control_linear;
     }
 
-    dynamics_state[0] = {
-      reference.angle[0], reference.angular_velocity[0]};
-    for (std::size_t index = 0; index < kControlCount; ++index) {
+    dynamics_state[0] = config.use_initial_state
+      ? State{init_inv * (init_q * config.initial_state - value_gradient[0])}
+      : State{reference.angle[0], reference.angular_velocity[0]};
+    final_x0 = dynamics_state[0];
+    for (std::size_t index = 0; index < controls; ++index) {
       dynamics_control[index] =
         -feedback[index].dot(dynamics_state[index]) - feedforward[index];
       dynamics_state[index + 1] =
@@ -142,7 +171,7 @@ TinyMpcAxisSolution solveTinyMpcAxis(
     previous_slack = slack;
     primal_residual = 0.0;
     dual_residual = 0.0;
-    for (std::size_t index = 0; index < kControlCount; ++index) {
+    for (std::size_t index = 0; index < controls; ++index) {
       slack[index] = std::clamp(
         dynamics_control[index] + dual[index],
         config.min_acceleration,
@@ -176,8 +205,8 @@ TinyMpcAxisSolution solveTinyMpcAxis(
       }
       if (next_rho != config.rho) {
         const double dual_scale = config.rho / next_rho;
-        for (double& value : dual) {
-          value *= dual_scale;
+        for (std::size_t index = 0; index < controls; ++index) {
+          dual[index] *= dual_scale;
         }
         config.rho = next_rho;
         if (!precompute()) {
@@ -189,19 +218,19 @@ TinyMpcAxisSolution solveTinyMpcAxis(
 
   // ADMM 的 dynamics_control 在未收敛时可能略微越界。用投影后的控制量
   // 重新正向展开，保证返回轨迹严格满足盒约束和离散动力学。
-  State state{reference.angle[0], reference.angular_velocity[0]};
-  for (std::size_t index = 0; index < kTinyMpcHorizon; ++index) {
+  State state = final_x0;
+  for (std::size_t index = 0; index < horizon; ++index) {
     solution.angle[index] = state.x();
     solution.angular_velocity[index] = state.y();
-    if (index < kControlCount) {
+    if (index < controls) {
       solution.acceleration[index] = slack[index];
       state = A * state + B * slack[index];
     }
   }
-  solution.acceleration.back() = solution.acceleration[kControlCount - 1];
+  solution.acceleration[horizon - 1] = solution.acceleration[controls - 1];
 
   solution.valid = solution.info.converged;
-  for (std::size_t index = 0; index < kTinyMpcHorizon; ++index) {
+  for (std::size_t index = 0; index < horizon; ++index) {
     solution.valid = solution.valid
       && std::isfinite(solution.angle[index])
       && std::isfinite(solution.angular_velocity[index])
@@ -212,13 +241,19 @@ TinyMpcAxisSolution solveTinyMpcAxis(
 
 TinyMpcSolution solveTinyMpc(
   const TinyMpcReference& reference,
-  const PlannerConfig& config)
+  const PlannerConfig& config,
+  TinyMpcPlateWarmStart* warm_start)
 {
   TinyMpcSolution solution;
-  if (!reference.valid) {
+  if (!reference.valid
+      || reference.horizon < 2
+      || reference.horizon > kTinyMpcHorizon
+      || reference.control_index >= reference.horizon) {
     return solution;
   }
-  if (reference.optimize_in_plate) return solveTinyMpcPlateRegion(reference, config);
+  if (reference.optimize_in_plate) {
+    return solveTinyMpcPlateRegion(reference, config, warm_start);
+  }
 
   const TinyMpcAxisConfig yaw_config{
     config.yaw_angle_weight,
@@ -229,7 +264,12 @@ TinyMpcSolution solveTinyMpc(
     config.mpc_admm_rho,
     config.mpc_max_iterations,
     config.mpc_primal_tolerance,
-    config.mpc_dual_tolerance};
+    config.mpc_dual_tolerance,
+    reference.horizon,
+    reference.use_initial_state,
+    reference.initial_yaw_state,
+    reference.initial_angle_weight,
+    reference.initial_velocity_weight};
   const TinyMpcAxisConfig pitch_config{
     config.pitch_angle_weight,
     config.pitch_velocity_weight,
@@ -239,7 +279,12 @@ TinyMpcSolution solveTinyMpc(
     config.mpc_admm_rho,
     config.mpc_max_iterations,
     config.mpc_primal_tolerance,
-    config.mpc_dual_tolerance};
+    config.mpc_dual_tolerance,
+    reference.horizon,
+    reference.use_initial_state,
+    reference.initial_pitch_state,
+    reference.initial_angle_weight,
+    reference.initial_velocity_weight};
 
   solution.yaw = solveTinyMpcAxis(reference.yaw, yaw_config);
   solution.pitch = solveTinyMpcAxis(reference.pitch, pitch_config);

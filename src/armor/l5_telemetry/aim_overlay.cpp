@@ -103,6 +103,57 @@ void drawAimOverlay(
     }
   }
 
+  // 动态瞄点几何可视化：青色安全移动框、黄色实际瞄准点、绿/橙预测实弹落点。
+  if (input.plan.valid && input.plan.armor_geometry_valid && input.q_world_barrel
+      && input.plan.armor_center_world.allFinite()
+      && input.plan.armor_rotation_world.allFinite()) {
+    const Eigen::Vector3d e_u = input.plan.armor_rotation_world.col(1);
+    const Eigen::Vector3d e_v = input.plan.armor_rotation_world.col(2);
+    if (input.plan.in_plate_aim.valid && input.plan.in_plate_aim.limits.allFinite()
+        && input.plan.in_plate_aim.limits.maxCoeff() > 1e-4) {
+      const double lu = input.plan.in_plate_aim.limits.x();
+      const double lv = input.plan.in_plate_aim.limits.y();
+      const std::array<Eigen::Vector3d, 4> box_world{
+        input.plan.armor_center_world - lu * e_u - lv * e_v,
+        input.plan.armor_center_world + lu * e_u - lv * e_v,
+        input.plan.armor_center_world + lu * e_u + lv * e_v,
+        input.plan.armor_center_world - lu * e_u + lv * e_v};
+      std::array<cv::Point, 4> box_px{};
+      bool box_ok = true;
+      for (std::size_t i = 0; i < 4; ++i) {
+        const auto projected = projectWorldPoint(
+          box_world[i], calibration, *input.q_world_barrel);
+        if (!projected) { box_ok = false; break; }
+        box_px[i] = toPixel(*projected);
+      }
+      if (box_ok) {
+        for (std::size_t i = 0; i < 4; ++i) {
+          cv::line(image, box_px[i], box_px[(i + 1) % 4], {255, 255, 0}, 1, cv::LINE_AA);
+        }
+      }
+    }
+    if (const auto aim_px = projectWorldPoint(
+          input.plan.aim_point_world, calibration, *input.q_world_barrel)) {
+      const cv::Point pt = toPixel(*aim_px);
+      cv::circle(image, pt, 4, {0, 0, 0}, 2, cv::LINE_AA);
+      cv::circle(image, pt, 4, {0, 255, 255}, 1, cv::LINE_AA);
+      cv::line(image, {pt.x - 6, pt.y}, {pt.x + 6, pt.y}, {0, 255, 255}, 1, cv::LINE_AA);
+      cv::line(image, {pt.x, pt.y - 6}, {pt.x, pt.y + 6}, {0, 255, 255}, 1, cv::LINE_AA);
+    }
+    if (input.fire.predicted_fly_time > 0.0 && input.fire.predicted_hit_uv.allFinite()) {
+      const Eigen::Vector3d hit_world = input.plan.armor_center_world
+        + input.plan.armor_rotation_world.rightCols<2>() * input.fire.predicted_hit_uv;
+      if (const auto hit_px = projectWorldPoint(
+            hit_world, calibration, *input.q_world_barrel)) {
+        const cv::Point pt = toPixel(*hit_px);
+        const cv::Scalar color = input.fire.hit_inside_plate
+          ? cv::Scalar{0, 255, 0} : cv::Scalar{0, 165, 255};
+        cv::circle(image, pt, 4, {0, 0, 0}, cv::FILLED, cv::LINE_AA);
+        cv::circle(image, pt, 3, color, cv::FILLED, cv::LINE_AA);
+      }
+    }
+  }
+
   // 第一行展开 L3/L4 状态和全部开火拒绝原因，避免“+N”
   // 把真正的第二个门控隐藏掉。
   std::string status = trackStateName(input.track_state);
@@ -129,6 +180,18 @@ void drawAimOverlay(
     input.fire.pitch_error * kRadToDeg,
     input.fire.tolerance.pitch * kRadToDeg);
   drawOutlinedText(image, details, {12, 54}, {0, 255, 255}, 0.6);
+
+  // 第三行显示板内动态瞄点偏移、允许安全移动框半宽高与 MPC 状态。
+  const std::string aim_details = cv::format(
+    "aim u/v=%.1f/%.1f lim=%.1f/%.1f mm | mpc=%d feas=%d dir=%d",
+    input.plan.in_plate_aim.offset.x() * 1e3,
+    input.plan.in_plate_aim.offset.y() * 1e3,
+    input.plan.in_plate_aim.limits.x() * 1e3,
+    input.plan.in_plate_aim.limits.y() * 1e3,
+    input.plan.using_MPC ? 1 : 0,
+    input.plan.mpc_aim_feasible ? 1 : 0,
+    input.plan.in_plate_aim.direction);
+  drawOutlinedText(image, aim_details, {12, 78}, {255, 255, 0}, 0.55);
 }
 
 std::optional<Eigen::Vector4d> plannedImpactArmorPose(

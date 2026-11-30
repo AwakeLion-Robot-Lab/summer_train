@@ -259,7 +259,7 @@ std::vector<Armor> ArmorDecoder::decode(const InferenceResult& result,
   };
 
   std::vector<DecodedCandidate> candidates;
-  candidates.reserve(candidate_count);
+  candidates.reserve(64);
   for (std::size_t candidate = 0; candidate < candidate_count; ++candidate) {
     // 先筛低置信度候选，减少后续角点转换和 NMS 的工作量。没有 objectness 的
     // 模型必须先求类别 argmax 才拿得到置信度；有 objectness 的则把 argmax 推迟

@@ -4,6 +4,8 @@
 
 #include <Eigen/Core>
 
+#include <numbers>
+
 // SO(3) 的指数与对数映射，模板化在标量类型上。
 //
 // 全程用 ceres:: 而不是 std::：ceres/jet.h 把 std 的数学函数重新导出到 ceres
@@ -65,8 +67,13 @@ Eigen::Matrix<T, 3, 3> so3Exp(const Eigen::Matrix<T, 3, 1> & phi)
 //   R - Rᵀ = 2 sin θ · a^              由反对称部分取转轴
 //   φ = θ / (2 sin θ) · vee(R - Rᵀ)
 //
-// θ → π 时 sin θ → 0，scale 会发散，这里**没有**保护。调用点只有 ⊞ 和 ⊟，
-// 两者的输入都保证接近单位阵，碰不到 π。若在别处复用要自己补。
+// 整车名义旋转会经过 θ = π（小陀螺跨越 ±180°），因此对 θ → 0、一般角、
+// θ → π 三段分别处理：
+//   - θ → 0：退化为 ½ vee，避免 0/0；
+//   - 一般角：用 atan2(½‖vee‖, cos θ) 替代 acos，避免浮点越界和导数发散；
+//   - θ → π：从对称矩阵 ½(R + Rᵀ) + I 的最大对角列提取单位轴（模长 ≥ √(2/3)），
+//     角度取 π − atan2(½ u·vee, −cos θ)，在 π 两侧对 double 和 ceres::Jet
+//     均保持有限且 C∞ 光滑。
 template <typename T>
 Eigen::Matrix<T, 3, 1> so3Log(const Eigen::Matrix<T, 3, 3> & rotation)
 {
@@ -82,8 +89,33 @@ Eigen::Matrix<T, 3, 1> so3Log(const Eigen::Matrix<T, 3, 3> & rotation)
     return T(0.5) * vee;
   }
 
-  const T theta = ceres::acos(cos_theta);
-  const T scale = theta / (T(2.0) * ceres::sin(theta));
+  // θ → π 时 sin θ → 0，不能直接除 sin θ 或对 cos θ 求 acos。
+  if (cos_theta < T(-1.0 + 1e-10)) {
+    int best = 0;
+    if (rotation(1, 1) > rotation(best, best)) {
+      best = 1;
+    }
+    if (rotation(2, 2) > rotation(best, best)) {
+      best = 2;
+    }
+    Eigen::Matrix<T, 3, 1> axis;
+    for (int row = 0; row < 3; ++row) {
+      axis[row] = T(0.5) * (rotation(row, best) + rotation(best, row));
+    }
+    axis[best] += T(1.0);
+    Eigen::Matrix<T, 3, 1> unit_axis = axis / ceres::sqrt(axis.squaredNorm());
+    T sin_signed = T(0.5) * unit_axis.dot(vee);
+    if (sin_signed < T(0.0)) {
+      unit_axis = -unit_axis;
+      sin_signed = -sin_signed;
+    }
+    const T theta = T(std::numbers::pi) - ceres::atan2(sin_signed, -cos_theta);
+    return theta * unit_axis;
+  }
+
+  const T sin_theta = T(0.5) * ceres::sqrt(vee.squaredNorm());
+  const T theta = ceres::atan2(sin_theta, cos_theta);
+  const T scale = theta / (T(2.0) * sin_theta);
   return scale * vee;
 }
 

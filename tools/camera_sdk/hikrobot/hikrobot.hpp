@@ -17,7 +17,9 @@ namespace io
 class HikRobot : public L1Sensor::CameraBase
 {
 public:
-  HikRobot(double exposure_ms, double gain, const std::string & vid_pid);
+  HikRobot(double exposure_ms, double gain, const std::string & vid_pid,
+           double readout_delay_ms = 0.0,
+           std::string balance_white_mode = "once");
   ~HikRobot() override;
   bool read(
     cv::Mat & img,
@@ -28,12 +30,15 @@ public:
 private:
   struct CameraData
   {
-    cv::Mat img;
+    cv::Mat raw_bayer;
+    cv::ColorConversionCodes conversion{cv::COLOR_BayerBG2BGR};
     std::chrono::steady_clock::time_point timestamp;
   };
 
   double exposure_us_;
   double gain_;
+  double readout_delay_us_;
+  std::string balance_white_mode_;
 
   std::thread daemon_thread_;
   std::atomic<bool> daemon_quit_;

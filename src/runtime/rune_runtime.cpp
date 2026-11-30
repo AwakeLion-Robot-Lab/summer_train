@@ -12,6 +12,8 @@ Rune::PlanningConfig planningConfig(const RuneRuntimeConfig& config,
   result.gravity_m_s2 = tuning.planner.gravity;
   result.enable_air_resistance = tuning.planner.enable_air_resistance;
   result.linear_drag_coefficient = tuning.planner.linear_drag_coefficient;
+  result.quadratic_drag_coefficient = tuning.planner.quadratic_drag_coefficient;
+  result.muzzle_offset_barrel = tuning.planner.muzzle_offset_barrel;
   result.max_iterations = tuning.planner.max_iterations;
   result.flight_time_tolerance_s =
       std::chrono::duration<double>(tuning.planner.fly_time_tolerance).count();
@@ -28,7 +30,9 @@ RuneRuntime::RuneRuntime(const RuneRuntimeConfig& config,
                 std::make_unique<Rune::ScutContourDetector>(config.scut_detector, !config.fire.shoot_enable)),
       image_refiner_(config.image_refiner),
       processor_(config.geometry, config.estimator, planningConfig(config, tuning), {}, config.fire),
-      tuning_(tuning), max_feedback_age_s_(config.fire.max_plan_age_s) {}
+      tuning_(tuning),
+      bullet_speed_estimator_(tuning.default_bullet_speed, tuning.bullet_speed_filter),
+      max_feedback_age_s_(config.fire.max_plan_age_s) {}
 
 void RuneRuntime::detect(Rune::Frame& frame) {
   frame.detections = detector_->detect(frame);
@@ -42,8 +46,7 @@ std::optional<L1Sensor::SerialCommand> RuneRuntime::process(
   Rune::ControlInput control;
   control.command_at = command_at;
   control.feedback_at = state.timestamp;
-  control.bullet_speed_m_s = std::isfinite(state.bullet_speed) && state.bullet_speed > 0
-      ? state.bullet_speed : tuning_.default_bullet_speed;
+  control.bullet_speed_m_s = bullet_speed_estimator_.update(state.bullet_speed).speed;
   control.fire_delay_s = tuning_.latency.fireDelay(command_.yaw_rate_rad_s);
   const bool actual_pose_valid = actual_pose && actual_pose->coeffs().allFinite() &&
       actual_pose->norm() > 1e-6;

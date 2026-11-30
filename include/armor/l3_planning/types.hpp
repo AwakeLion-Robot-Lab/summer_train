@@ -82,6 +82,8 @@ struct InPlateAimConfig {
   double large_width{0.230};
   double height{0.125};
   double hit_margin_ratio{0.6};
+  // 瞄点主动移动允许比例；<=0 时沿用 hit_margin_ratio，设置时须在 (0, hit_margin_ratio] 内。
+  double aim_margin_ratio{0.0};
   double edge_margin{0.005};
   double uncertainty_sigma{2.0};
   double lookahead{0.08};
@@ -107,6 +109,8 @@ struct InPlateAimState {
   TimePoint gun_timestamp{}; // 实际反馈时刻，与发射延迟分开
   double gun_yaw{0.0};
   double gun_yaw_rate{0.0};
+  double gun_pitch{0.0};      // 向上为正，与弹道 pitch 同号
+  double gun_pitch_rate{0.0};
 };
 
 struct InPlateAimPoint {
@@ -147,7 +151,9 @@ struct AimReference {
   TimePoint fire_time{};
   double bullet_speed{0.0};
   double gravity{9.80665};
-  double drag_coefficient{0.0};
+  double drag_coefficient{0.0};            // 实际生效的等效阻尼 k_eff，s^-1
+  double quadratic_drag_coefficient{0.0};  // 速度无关二次阻力常数 c_q，m^-1
+  Eigen::Vector3d muzzle_offset_barrel{Eigen::Vector3d::Zero()};
   // 有效受击面半尺寸。瞄点运动另扣 edge_margin，不能再次缩小这里的边界。
   double hit_half_width{0.0};
   double hit_half_height{0.0};
@@ -202,10 +208,15 @@ struct PlannerConfig {
   double angle_tolerance{0.0};       // rad，0 表示暂不启用
 
   double gravity{9.80665}; // 重力加速度绝对值，单位 m/s^2
-  // 弹道模型选择。关闭时使用真空弹道；开启时使用 a_drag=-k*v。
+  // 弹道模型选择。关闭时使用真空弹道；开启时优先按 quadratic_drag_coefficient 算速度自适应阻尼，
+  // 若其 <= 0 则退回固定线性阻尼 linear_drag_coefficient。
   bool enable_air_resistance{false};
   // 有效线性阻力系数 k，单位 s^-1，需要通过实弹落点标定。
   double linear_drag_coefficient{0.0};
+  // 速度无关二次阻力常数 c_q = 0.5*rho*Cd*A/m，单位 m^-1（17mm≈0.0204，42mm≈0.0097）。
+  double quadratic_drag_coefficient{0.0};
+  // 枪口出膛点相对云台旋转中心的偏置 [L_x 前伸, d_y 左偏, d_z 上偏]，单位 m。
+  Eigen::Vector3d muzzle_offset_barrel{Eigen::Vector3d::Zero()};
 
   // 切换或首次锁板时，yaw/pitch 分轴判断是否已经到位，单位 degree。
   double switch_yaw_dead_zone{5.0};
@@ -245,6 +256,11 @@ struct PlannerConfig {
   double mpc_admm_rho{1.0}; // README 指定的 ADMM 罚参数
   double mpc_primal_tolerance{1e-3};
   double mpc_dual_tolerance{1e-3};
+  // true：50 点未来滚动窗口（[0, +0.49s]）并以当前云台姿态/速度软锚定；
+  // false：100 点居中参考窗口（[-0.50s, +0.49s]，历史与未来均仅跟可见面）。
+  bool mpc_closed_loop{true};
+  double mpc_initial_angle_weight{20000.0};
+  double mpc_initial_velocity_weight{6000.0};
 
 };
 

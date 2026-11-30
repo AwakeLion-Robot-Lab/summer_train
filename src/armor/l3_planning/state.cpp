@@ -69,10 +69,14 @@ constexpr double kPi = 3.14159265358979323846;
     config.switch_yaw_dead_zone * kPi / 180.0;
   const double pitch_threshold =
     config.switch_pitch_dead_zone * kPi / 180.0;
+  const double effective_yaw_error =
+    std::max(0.0, candidate.aim_yaw_error - candidate.aim_yaw_slack);
+  const double effective_pitch_error =
+    std::max(0.0, candidate.aim_pitch_error - candidate.aim_pitch_slack);
   return std::isfinite(candidate.aim_yaw_error)
          && std::isfinite(candidate.aim_pitch_error)
-         && candidate.aim_yaw_error <= yaw_threshold
-         && candidate.aim_pitch_error <= pitch_threshold;
+         && effective_yaw_error <= yaw_threshold
+         && effective_pitch_error <= pitch_threshold;
 }
 
 [[nodiscard]] bool selectableWindow(

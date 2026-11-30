@@ -139,24 +139,31 @@ cv::Rect net(
     return image_rect;
   }
 
-  // ② 按距上次更新的时长线性膨胀，超时直接退化成整图：越久没更新预测越不可
-  //    信，搜索范围就该越大，跟丢时 ROI 会自动放手，而不是把网络锁死在一个
-  //    错误的小窗口里。
-  const int base_side = std::max(ratio_rect.width, ratio_rect.height);
-  const int max_side = std::max(image_size.width, image_size.height);
-  int side = max_side;
+  // ② 按距上次更新的时长线性膨胀，超时退化成整图；膨胀过程保持网络宽高比
+  //    （1:1 方形或 4:3 等非方形输入均不浪费有效像素）。
+  const double base_width = std::max(1.0, static_cast<double>(ratio_rect.width));
+  const double base_height = std::max(1.0, static_cast<double>(ratio_rect.height));
+  const double max_width = std::max(
+    static_cast<double>(image_size.width),
+    static_cast<double>(image_size.height) * ratio);
+  const double max_height = max_width / ratio;
+  double width = max_width;
+  double height = max_height;
   if (focus.lost_thres > 0.0 && focus.lost_time < focus.lost_thres) {
     const double fraction = std::clamp(focus.lost_time / focus.lost_thres, 0.0, 1.0);
-    side = static_cast<int>(std::round(base_side + (max_side - base_side) * fraction));
+    width = base_width + (max_width - base_width) * fraction;
+    height = base_height + (max_height - base_height) * fraction;
   }
-  side = std::clamp(side, 1, max_side);
 
-  // ③ 扩成方形，适配常见的方形网络输入。
-  const int square_center_x = ratio_rect.x + ratio_rect.width / 2;
-  const int square_center_y = ratio_rect.y + ratio_rect.height / 2;
-  cv::Rect square(square_center_x - side / 2, square_center_y - side / 2, side, side);
-  square &= image_rect;
-  return square.empty() ? image_rect : square;
+  // ③ 按目标宽高比居中裁回图像范围。
+  const int out_width = std::max(1, static_cast<int>(std::round(width)));
+  const int out_height = std::max(1, static_cast<int>(std::round(height)));
+  const int out_center_x = ratio_rect.x + ratio_rect.width / 2;
+  const int out_center_y = ratio_rect.y + ratio_rect.height / 2;
+  cv::Rect expanded(
+    out_center_x - out_width / 2, out_center_y - out_height / 2, out_width, out_height);
+  expanded &= image_rect;
+  return expanded.empty() ? image_rect : expanded;
 }
 
 }  // namespace L3Estimation::Roi

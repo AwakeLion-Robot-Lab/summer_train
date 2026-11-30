@@ -37,13 +37,21 @@ bool validPlannerConfig(const PlannerConfig& config) noexcept
         && std::isfinite(config.mpc_primal_tolerance)
         && config.mpc_primal_tolerance > 0.0
         && std::isfinite(config.mpc_dual_tolerance)
-        && config.mpc_dual_tolerance > 0.0);
+        && config.mpc_dual_tolerance > 0.0
+        && std::isfinite(config.mpc_initial_angle_weight)
+        && config.mpc_initial_angle_weight >= 0.0
+        && std::isfinite(config.mpc_initial_velocity_weight)
+        && config.mpc_initial_velocity_weight >= 0.0);
+  const bool has_valid_drag =
+    (std::isfinite(config.quadratic_drag_coefficient) && config.quadratic_drag_coefficient > 0.0)
+    || (std::isfinite(config.linear_drag_coefficient) && config.linear_drag_coefficient > 0.0);
   const bool ballistic_valid =
     std::isfinite(config.gravity)
     && config.gravity > 0.0
-    && (!config.enable_air_resistance
-        || (std::isfinite(config.linear_drag_coefficient)
-            && config.linear_drag_coefficient > 0.0));
+    && std::isfinite(config.quadratic_drag_coefficient)
+    && config.quadratic_drag_coefficient >= 0.0
+    && config.muzzle_offset_barrel.allFinite()
+    && (!config.enable_air_resistance || has_valid_drag);
 
   return validInPlateAimConfig(config.in_plate_aim)
          && config.max_iterations > 0

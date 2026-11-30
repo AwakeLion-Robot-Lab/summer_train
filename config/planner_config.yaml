@@ -29,16 +29,29 @@ ballistic:
   # 下位机尚未拿到有效弹速时，用该值继续计算弹道。
   # 回退值为有效正数时，L5 仍允许开火，因此需按实际弹速标定。
   default_bullet_speed_mps: 25.0
+  # 下位机实测弹速合法门限与抗卡弹中位数滤波参数（单位 m/s）。
+  # 超出 [min, max] 的异常包不会进入滤波器；单发跳变超过 outlier_jump 拒收，连续 2 发同侧跳变自动适应新档位。
+  min_bullet_speed_mps: 10.0
+  max_bullet_speed_mps: 35.0
+  speed_outlier_jump_mps: 3.0
+  speed_filter_window: 5
 
   # 重力加速度绝对值，单位 m/s^2，必须大于 0。
   gravity_mps2: 9.80665
 
-  # false 使用真空抛物线模型；true 使用线性空气阻力模型。
+  # false 使用真空抛物线模型；true 使用空气阻力模型。
   enable_air_resistance: true
 
-  # 线性阻力模型 a_drag=-k*v 的系数 k，单位 s^-1。
-  # 开启空气阻力后必须大于 0，需要根据实弹落点标定。
+  # 固定线性阻力系数 k，单位 s^-1；仅在 quadratic_drag_coefficient_per_m <= 0 时生效。
   linear_drag_coefficient_per_s: 0.5
+
+  # 速度无关的二次气动阻力常数 c_q = 0.5*rho*Cd*A/m，单位 m^-1：
+  # 17mm 弹丸约 0.0204，42mm 大弹丸约 0.0097；> 0 时随弹速与距离自动换算等效阻尼，设 0 退回固定线性阻力。
+  quadratic_drag_coefficient_per_m: 0.0204
+
+  # 枪口出膛点相对云台旋转中心的几何偏置 [L_x 前伸, d_y 左偏, d_z 上偏]，单位 m。
+  # 默认 [0, 0, 0] 保持现状；实测机械尺寸后填入可消除近/远距视差与枪管内飞行时间误差。
+  muzzle_offset_barrel_m: [0.0, 0.0, 0.0]
 
 selection:
   # 切换或首次锁定装甲板后，允许进入稳定计数的最大分轴瞄准误差。
@@ -111,7 +124,10 @@ in_plate_aim:
   small_width_m: 0.135
   large_width_m: 0.230
   height_m: 0.125
-  hit_margin_ratio: 0.3
+  # 有效受击面比例（与 auto_aim.yaml fire.hit_margin_ratio 对齐，供 L4/L5 判定命中边界）。
+  hit_margin_ratio: 0.6
+  # 瞄点主动移动允许比例（<= hit_margin_ratio），与受击面边界解耦避免动态瞄点被锁死在板心。
+  aim_margin_ratio: 0.55
   edge_margin_m: 0.005
   uncertainty_sigma: 2.0
   # 以下四项仅用于 independent / fixed_diagonal；mpc 模式不使用。
@@ -150,6 +166,14 @@ mpc:
 
   # ADMM 对偶残差收敛阈值，必须大于 0；越小要求越严格。
   dual_tolerance: 0.001
+
+  # true：启用 50 点未来滚动窗口（[0, +0.49s]），以当前云台实测角度/速度软锚定；
+  # false：退回 100 点居中窗口（[-0.50s, +0.49s]，历史段亦反推可见板）。
+  closed_loop: true
+  # 初始状态软锚定权重（远小于角度跟踪权重 9e6）：板内顺着当前枪口选近缘，板外不拖慢响应；
+  # 速度锚定权重与 Riccati 初速 Hessian 同量级，抑制未来换板前的反向甩动。
+  initial_angle_weight: 20000.0
+  initial_velocity_weight: 6000.0
 
   yaw:
     # Q_yaw[0]：yaw 角度跟踪误差权重；README 值为 9e6。

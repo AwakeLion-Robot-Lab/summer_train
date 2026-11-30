@@ -71,6 +71,10 @@ void SerialWorker::stop() {
     std::lock_guard<std::mutex> lock(state_mutex_);
     pose_cv_.notify_all();
   }
+  {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    tx_cv_.notify_all();
+  }
 
   if (rx_thread_.joinable()) {
     rx_thread_.join();
@@ -88,16 +92,19 @@ bool SerialWorker::isRunning() const { return running_.load(); }
 
 // 更新发送线程下一次要发给下位机的控制命令。
 void SerialWorker::updateCommand(const SerialCommand &command, bool single_shoot) {
-  std::lock_guard<std::mutex> lock(command_mutex_);
-  latest_command_ = command;
-  constexpr double kDegToRad = std::numbers::pi / 180.0;
-  latest_command_.yaw += config_.command_yaw_offset_deg * kDegToRad;
-  latest_command_.pitch += config_.command_pitch_offset_deg * kDegToRad;
-  last_command_update_ = std::chrono::steady_clock::now();
-  has_command_ = true;
-  command_timed_out_ = false;
-  single_shoot_ = single_shoot;
-  ++command_generation_;
+  {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    latest_command_ = command;
+    constexpr double kDegToRad = std::numbers::pi / 180.0;
+    latest_command_.yaw += config_.command_yaw_offset_deg * kDegToRad;
+    latest_command_.pitch += config_.command_pitch_offset_deg * kDegToRad;
+    last_command_update_ = std::chrono::steady_clock::now();
+    has_command_ = true;
+    command_timed_out_ = false;
+    single_shoot_ = single_shoot;
+    ++command_generation_;
+  }
+  tx_cv_.notify_one();
 }
 
 // 获取最近一次从串口解析出的机器人状态。
@@ -209,22 +216,25 @@ void SerialWorker::rxLoop() {
   }
 }
 
-// 发送线程：按配置频率把最新控制命令编码后写入串口。
+// 发送线程：新命令到达时立即事件唤醒发送，空闲时按配置频率周期保活重发。
 void SerialWorker::txLoop() {
   const int tx_rate_hz = std::max(config_.tx_rate_hz, 1);
   const auto period =
       std::chrono::microseconds(std::max(1, 1'000'000 / tx_rate_hz));
+  // 限制连续事件写入的最小间隔，既大幅压缩排队延迟，又避免突发流量冲垮下位机串口。
+  const auto min_tx_gap = std::min(period, std::chrono::microseconds(1500));
   const auto command_timeout =
       std::chrono::milliseconds(std::max(config_.command_timeout_ms, 1));
   const auto reconnect_interval =
       std::chrono::milliseconds(std::max(config_.reconnect_interval_ms, 1));
 
   std::uint64_t timed_generation = 0;
+  std::uint64_t last_sent_generation = 0;
+  std::chrono::steady_clock::time_point last_write_at{};
   while (running_.load()) {
-    const auto next_tick = std::chrono::steady_clock::now() + period;
-
     if (!ensureOpen()) {
-      std::this_thread::sleep_for(reconnect_interval);
+      std::unique_lock<std::mutex> lock(command_mutex_);
+      tx_cv_.wait_for(lock, reconnect_interval, [&] { return !running_.load(); });
       continue;
     }
 
@@ -232,10 +242,12 @@ void SerialWorker::txLoop() {
     bool command_expired = false;
     bool single_shoot = false;
     std::uint64_t generation = 0;
+    std::uint64_t observed_generation = 0;
     std::chrono::steady_clock::time_point queued_at{};
     {
       std::lock_guard<std::mutex> lock(command_mutex_);
       const auto now = std::chrono::steady_clock::now();
+      observed_generation = command_generation_;
       const bool command_is_fresh =
           has_command_ && now - last_command_update_ <= command_timeout;
       if (command_is_fresh) {
@@ -267,6 +279,7 @@ void SerialWorker::txLoop() {
     const auto write_started_at = std::chrono::steady_clock::now();
     if (port_.write(bytes) == bytes.size()) {
       const auto write_completed_at = std::chrono::steady_clock::now();
+      last_write_at = write_completed_at;
       if (single_shoot && command.shoot) {
         std::lock_guard<std::mutex> lock(command_mutex_);
         // 写串口期间可能收到新命令，不能清除新一代命令的射击位。
@@ -283,10 +296,29 @@ void SerialWorker::txLoop() {
       }
       sent_command_count_.fetch_add(1);
     } else {
+      last_write_at = std::chrono::steady_clock::now();
       failed_command_count_.fetch_add(1);
     }
+    last_sent_generation = observed_generation;
 
-    std::this_thread::sleep_until(next_tick);
+    const auto next_periodic = last_write_at + period;
+    bool woke_for_new_command = false;
+    {
+      std::unique_lock<std::mutex> lock(command_mutex_);
+      woke_for_new_command = tx_cv_.wait_until(lock, next_periodic, [&] {
+        return !running_.load() || command_generation_ != last_sent_generation;
+      });
+    }
+    if (!running_.load()) {
+      break;
+    }
+    if (woke_for_new_command) {
+      const auto earliest_send = last_write_at + min_tx_gap;
+      if (std::chrono::steady_clock::now() < earliest_send) {
+        std::unique_lock<std::mutex> lock(command_mutex_);
+        tx_cv_.wait_until(lock, earliest_send, [&] { return !running_.load(); });
+      }
+    }
   }
 }
 

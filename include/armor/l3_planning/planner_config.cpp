@@ -29,9 +29,19 @@ void readOptional(
 
 void validate(const PlannerTuning& tuning)
 {
+  const auto& bsf = tuning.bullet_speed_filter;
+  const bool bullet_filter_valid =
+    finitePositive(bsf.min_speed_mps)
+    && finitePositive(bsf.max_speed_mps)
+    && bsf.min_speed_mps < bsf.max_speed_mps
+    && std::isfinite(bsf.outlier_jump_mps)
+    && bsf.outlier_jump_mps > 0.0
+    && bsf.window_size >= 1
+    && bsf.window_size <= 31;
   const bool valid =
     tuning.latency.ready()
     && finitePositive(tuning.default_bullet_speed)
+    && bullet_filter_valid
     && validPlannerConfig(tuning.planner)
     && validArmorScoreWeights(tuning.armor_score_weights)
     && validFacingAngleThresholds(
@@ -86,6 +96,22 @@ PlannerTuning loadPlannerTuning(const std::string& config_path)
     ballistic,
     "default_bullet_speed_mps",
     tuning.default_bullet_speed);
+  readOptional(
+    ballistic,
+    "min_bullet_speed_mps",
+    tuning.bullet_speed_filter.min_speed_mps);
+  readOptional(
+    ballistic,
+    "max_bullet_speed_mps",
+    tuning.bullet_speed_filter.max_speed_mps);
+  readOptional(
+    ballistic,
+    "speed_outlier_jump_mps",
+    tuning.bullet_speed_filter.outlier_jump_mps);
+  readOptional(
+    ballistic,
+    "speed_filter_window",
+    tuning.bullet_speed_filter.window_size);
   readOptional(ballistic, "gravity_mps2", config.gravity);
   readOptional(
     ballistic, "enable_air_resistance", config.enable_air_resistance);
@@ -93,6 +119,18 @@ PlannerTuning loadPlannerTuning(const std::string& config_path)
     ballistic,
     "linear_drag_coefficient_per_s",
     config.linear_drag_coefficient);
+  readOptional(
+    ballistic,
+    "quadratic_drag_coefficient_per_m",
+    config.quadratic_drag_coefficient);
+  if (ballistic && ballistic["muzzle_offset_barrel_m"]) {
+    const YAML::Node offset = ballistic["muzzle_offset_barrel_m"];
+    if (!offset.IsSequence() || offset.size() != 3) {
+      throw std::invalid_argument("ballistic.muzzle_offset_barrel_m must be a 3-element sequence [L_x, d_y, d_z]");
+    }
+    config.muzzle_offset_barrel = Eigen::Vector3d{
+      offset[0].as<double>(), offset[1].as<double>(), offset[2].as<double>()};
+  }
 
   const YAML::Node selection = root["selection"];
   // 兼容旧配置：单一门限同时作为两轴默认值；新分轴字段可分别覆盖。
@@ -154,6 +192,7 @@ PlannerTuning loadPlannerTuning(const std::string& config_path)
   readOptional(in_plate, "large_width_m", aim.large_width);
   readOptional(in_plate, "height_m", aim.height);
   readOptional(in_plate, "hit_margin_ratio", aim.hit_margin_ratio);
+  readOptional(in_plate, "aim_margin_ratio", aim.aim_margin_ratio);
   readOptional(in_plate, "edge_margin_m", aim.edge_margin);
   readOptional(in_plate, "uncertainty_sigma", aim.uncertainty_sigma);
   readOptional(in_plate, "lookahead_s", aim.lookahead);
@@ -180,6 +219,9 @@ PlannerTuning loadPlannerTuning(const std::string& config_path)
   readOptional(mpc, "admm_rho", config.mpc_admm_rho);
   readOptional(mpc, "primal_tolerance", config.mpc_primal_tolerance);
   readOptional(mpc, "dual_tolerance", config.mpc_dual_tolerance);
+  readOptional(mpc, "closed_loop", config.mpc_closed_loop);
+  readOptional(mpc, "initial_angle_weight", config.mpc_initial_angle_weight);
+  readOptional(mpc, "initial_velocity_weight", config.mpc_initial_velocity_weight);
 
   const YAML::Node yaw = mpc["yaw"];
   readOptional(yaw, "angle_weight", config.yaw_angle_weight);

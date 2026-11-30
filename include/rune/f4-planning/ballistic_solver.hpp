@@ -15,6 +15,9 @@ struct BallisticSolution {
 
 [[nodiscard]] std::optional<BallisticSolution> solveBallistic(
   const Eigen::Vector3d& target_barrel, double speed, double gravity,
-  bool enable_air_resistance = false, double linear_drag_coefficient = 0.0);
+  bool enable_air_resistance = false, double linear_drag_coefficient = 0.0,
+  double quadratic_drag_coefficient = 0.0,
+  const Eigen::Vector3d& muzzle_offset_barrel = Eigen::Vector3d::Zero(),
+  std::optional<double> initial_pitch = std::nullopt);
 
 }  // namespace Rune::detail

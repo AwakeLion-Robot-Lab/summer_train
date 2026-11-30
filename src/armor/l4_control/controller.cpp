@@ -47,7 +47,8 @@ std::optional<SerialCommand> Controller::update(
   L3Estimation::TrackState track_state,
   const L4Planning::AimPlan& plan,
   const std::optional<Eigen::Quaterniond>& actual_pose,
-  bool effective_bullet_speed_valid)
+  bool effective_bullet_speed_valid,
+  bool compute_hit_diagnostics)
 {
   std::optional<Eigen::Vector2d> actual_angles;
   if (actual_pose && actual_pose->coeffs().allFinite()) {
@@ -76,6 +77,7 @@ std::optional<SerialCommand> Controller::update(
     std::abs(L6Telemetry::limit_rad(
       (*command_angles)[0] - last_command_->yaw)) > command_jump_threshold_;
   input.bullet_speed_valid = effective_bullet_speed_valid;
+  input.compute_hit_diagnostics = compute_hit_diagnostics;
 
   last_decision_ = fire_decider_.decide(input);
   std::optional<SerialCommand> command = makeCommand(plan, last_decision_);
@@ -94,6 +96,10 @@ std::optional<SerialCommand> Controller::safeHold() const
   }
   SerialCommand command = *last_command_;
   command.shoot = false;
+  command.yaw_velocity = 0.0;
+  command.pitch_velocity = 0.0;
+  command.yaw_acceleration = 0.0;
+  command.pitch_acceleration = 0.0;
   return command;
 }
 
@@ -105,18 +111,19 @@ std::optional<SerialCommand> Controller::makeCommand(
   if (!angles) {
     return std::nullopt;
   }
+  // 规划层 pitch 向上为正，电控串口 pitch 及前馈导数均向下为正，因此一并取反。
   SerialCommand command{(*angles)[0], -(*angles)[1], decision.shoot};
   if (plan.using_MPC && !plan.samples.empty()) {
     const auto &sample = plan.samples.front();
     command.yaw_velocity = sample.yaw_rate;
     command.yaw_acceleration = sample.yaw_acceleration;
-    command.pitch_velocity = sample.pitch_rate;
-    command.pitch_acceleration = sample.pitch_acceleration;
+    command.pitch_velocity = -sample.pitch_rate;
+    command.pitch_acceleration = -sample.pitch_acceleration;
   } else {
     command.yaw_velocity = plan.yaw_rate;
     command.yaw_acceleration = plan.yaw_acceleration;
-    command.pitch_velocity = plan.pitch_rate;
-    command.pitch_acceleration = plan.pitch_acceleration;
+    command.pitch_velocity = -plan.pitch_rate;
+    command.pitch_acceleration = -plan.pitch_acceleration;
   }
   return command;
 }

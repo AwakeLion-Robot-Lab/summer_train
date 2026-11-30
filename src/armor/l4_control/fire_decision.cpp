@@ -1,5 +1,6 @@
 #include "l4_control/fire_decision.hpp"
 
+#include "l3_planning/ballistic_solver.hpp"
 #include "l5_telemetry/math.hpp"
 #include "l2_estimation/armor/vehicle_model.hpp"
 
@@ -59,10 +60,15 @@ bool actualHit(const FireInput& input, const FireConfig& config, FireDecision& d
     return false;
   }
   const Eigen::Vector3d translation = plan.armor_center_barrel - plan.armor_center_world;
-  const Eigen::Vector3d initial_velocity = plan.bullet_speed * Eigen::Vector3d{
-    std::cos(input.actual_pitch) * std::cos(input.actual_yaw),
-    std::cos(input.actual_pitch) * std::sin(input.actual_yaw),
-    std::sin(input.actual_pitch)};
+  L4Planning::BallisticModel model;
+  model.bullet_speed = plan.bullet_speed;
+  model.gravity = plan.gravity;
+  model.enable_air_resistance = plan.drag_coefficient > 1e-12;
+  model.linear_drag_coefficient = plan.drag_coefficient;
+  model.quadratic_drag_coefficient = plan.quadratic_drag_coefficient;
+  model.muzzle_offset_barrel = plan.muzzle_offset_barrel;
+  const double effective_k = plan.drag_coefficient > 1e-12 ? plan.drag_coefficient : 0.0;
+  const L4Planning::BallisticSolver solver;
   const auto evaluate = [&](double time, Eigen::Vector3d& relative,
                             Eigen::Isometry3d& pose) {
     const auto impact_time = plan.fire_time + std::chrono::duration_cast<L4Planning::TimePoint::duration>(
@@ -72,15 +78,10 @@ bool actualHit(const FireInput& input, const FireConfig& config, FireDecision& d
     predicted.predict(impact_time);
     pose = L3Estimation::VehicleModel::armorPose<double>(
       predicted.rawState().data(), plan.armor_id, predicted.armor_num(), predicted.name);
-    double travel = time;
-    double drop = 0.5 * plan.gravity * time * time;
-    if (plan.drag_coefficient > 1e-8) {
-      const double k = plan.drag_coefficient;
-      travel = -std::expm1(-k * time) / k;
-      drop = plan.gravity * (time - travel) / k;
-    }
-    const Eigen::Vector3d bullet = initial_velocity * travel - Eigen::Vector3d{0.0, 0.0, drop};
-    relative = bullet - translation - pose.translation();
+    const auto bullet = solver.evaluateTrajectory(
+      model, input.actual_yaw, input.actual_pitch, time, effective_k);
+    if (!bullet.valid) return false;
+    relative = bullet.position_barrel - translation - pose.translation();
     return relative.allFinite() && pose.matrix().allFinite();
   };
 
@@ -203,10 +204,18 @@ FireDecision FireDecider::decide(const FireInput& input) const
     armor_name);
 
   if (command_angles) {
-    decision.yaw_error = std::abs(
-      L6Telemetry::limit_rad((*command_angles)[0] - input.actual_yaw));
-    decision.pitch_error = std::abs(
-      L6Telemetry::limit_rad((*command_angles)[1] - input.actual_pitch));
+    const double signed_yaw =
+      L6Telemetry::limit_rad(input.actual_yaw - (*command_angles)[0]);
+    const double signed_pitch =
+      L6Telemetry::limit_rad(input.actual_pitch - (*command_angles)[1]);
+    decision.yaw_error = std::abs(signed_yaw);
+    decision.pitch_error = std::abs(signed_pitch);
+    if (decision.tolerance.valid) {
+      decision.tolerance.yaw = signed_yaw >= 0.0
+        ? decision.tolerance.yaw_pos : decision.tolerance.yaw_neg;
+      decision.tolerance.pitch = signed_pitch >= 0.0
+        ? decision.tolerance.pitch_pos : decision.tolerance.pitch_neg;
+    }
   }
 
   decision.aim_error_within_tolerance = command_angles && decision.tolerance.valid
@@ -215,7 +224,9 @@ FireDecision FireDecider::decide(const FireInput& input) const
   if (config_.stop_fire_on_aim_error && !decision.aim_error_within_tolerance) {
     reject(RejectReason::AimError);
   }
-  decision.hit_inside_plate = actualHit(input, config_, decision);
+  decision.hit_inside_plate = input.compute_hit_diagnostics
+    ? actualHit(input, config_, decision)
+    : false;
 
   const bool only_disabled = std::all_of(
     decision.reasons.begin(), decision.reasons.end(),
@@ -252,8 +263,6 @@ AimTolerance FireDecider::tolerance(
   const double effective_half_width = plan.armor_geometry_valid
     ? std::min(plan.hit_half_width, 0.5 * width * config_.hit_margin_ratio)
     : 0.5 * width * config_.hit_margin_ratio;
-  // 容差关于瞄准点对称，不按相对板心的偏移扣减一侧余量。
-  const double half_width = effective_half_width * facing;
 
   const double line_of_sight_pitch = std::atan2(point.z(), horizontal);
   const double tilt = std::abs(std::cos(
@@ -261,12 +270,57 @@ AimTolerance FireDecider::tolerance(
   const double effective_half_height = plan.armor_geometry_valid
     ? std::min(plan.hit_half_height, 0.5 * config_.armor_height * config_.hit_margin_ratio)
     : 0.5 * config_.armor_height * config_.hit_margin_ratio;
-  const double half_height = effective_half_height * tilt;
 
-  result.yaw = std::max(std::atan2(half_width, horizontal), config_.min_yaw_tolerance);
-  result.pitch = std::max(std::atan2(half_height, slant), config_.min_pitch_tolerance);
-  result.valid = std::isfinite(result.yaw) && result.yaw >= 0.0
-    && std::isfinite(result.pitch) && result.pitch >= 0.0;
+  double u_pos = effective_half_width;
+  double u_neg = effective_half_width;
+  double v_pos = effective_half_height;
+  double v_neg = effective_half_height;
+  // 偏心动态瞄点按相对有效受击面边界的剩余余量构造有符号非对称容差：
+  // 外缘收紧防止越出装甲板，朝板心一侧放宽；板心 (0,0) 时与对称容差完全一致。
+  if (plan.armor_geometry_valid && plan.in_plate_aim.valid
+      && plan.in_plate_aim.offset.allFinite()
+      && plan.armor_rotation_world.allFinite()) {
+    const auto cmd = commandAngles(plan);
+    const double cmd_yaw = cmd ? (*cmd)[0] : line_of_sight;
+    const double cmd_pitch = cmd ? (*cmd)[1] : line_of_sight_pitch;
+    const Eigen::Vector3d yaw_dir{-std::sin(cmd_yaw), std::cos(cmd_yaw), 0.0};
+    const Eigen::Vector3d pitch_dir{
+      -std::sin(cmd_pitch) * std::cos(cmd_yaw),
+      -std::sin(cmd_pitch) * std::sin(cmd_yaw),
+      std::cos(cmd_pitch)};
+    const Eigen::Vector3d e_u = plan.armor_rotation_world.col(1);
+    const Eigen::Vector3d e_v = plan.armor_rotation_world.col(2);
+    const double dot_u = yaw_dir.dot(e_u);
+    if (std::abs(dot_u) > 1e-6 && effective_half_width > 1e-9) {
+      const double sign_u = dot_u > 0.0 ? 1.0 : -1.0;
+      const double u0 = plan.in_plate_aim.offset.x();
+      u_pos = std::clamp(effective_half_width - sign_u * u0, 0.0, 2.0 * effective_half_width);
+      u_neg = std::clamp(effective_half_width + sign_u * u0, 0.0, 2.0 * effective_half_width);
+    }
+    const double dot_v = pitch_dir.dot(e_v);
+    if (std::abs(dot_v) > 1e-6 && effective_half_height > 1e-9) {
+      const double sign_v = dot_v > 0.0 ? 1.0 : -1.0;
+      const double v0 = plan.in_plate_aim.offset.y();
+      v_pos = std::clamp(effective_half_height - sign_v * v0, 0.0, 2.0 * effective_half_height);
+      v_neg = std::clamp(effective_half_height + sign_v * v0, 0.0, 2.0 * effective_half_height);
+    }
+  }
+
+  const auto sideTol = [](double margin, double base_half, double projection,
+                          double distance, double min_tol) noexcept {
+    const double scale = base_half > 1e-9 ? std::min(1.0, margin / base_half) : 0.0;
+    return std::max(std::atan2(margin * projection, distance), min_tol * scale);
+  };
+  result.yaw_pos = sideTol(u_pos, effective_half_width, facing, horizontal, config_.min_yaw_tolerance);
+  result.yaw_neg = sideTol(u_neg, effective_half_width, facing, horizontal, config_.min_yaw_tolerance);
+  result.pitch_pos = sideTol(v_pos, effective_half_height, tilt, slant, config_.min_pitch_tolerance);
+  result.pitch_neg = sideTol(v_neg, effective_half_height, tilt, slant, config_.min_pitch_tolerance);
+  result.yaw = std::min(result.yaw_pos, result.yaw_neg);
+  result.pitch = std::min(result.pitch_pos, result.pitch_neg);
+  result.valid = std::isfinite(result.yaw_pos) && result.yaw_pos >= 0.0
+    && std::isfinite(result.yaw_neg) && result.yaw_neg >= 0.0
+    && std::isfinite(result.pitch_pos) && result.pitch_pos >= 0.0
+    && std::isfinite(result.pitch_neg) && result.pitch_neg >= 0.0;
   return result;
 }
 

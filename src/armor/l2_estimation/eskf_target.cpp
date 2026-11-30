@@ -355,7 +355,39 @@ int EskfTarget::armor_num() const noexcept
 
 void EskfTarget::predict(double dt)
 {
-  const VM::Motion motion{.dt = dt, .name = name};
+  const VM::Motion motion{
+    .dt = dt, .name = name, .outpost_direction = voter_.sign()};
+  if (!filter_ && std::isfinite(dt) && std::abs(dt) > 0.0) {
+    // 快照副本外推时同步按解析 SO(3) 误差状态转移雅可比传播协方差 P' = F P F^T，
+    // 让下游动态瞄点的不确定度随预测时间 dt 真实增长，而非冻结在观测时刻。
+    Covariance F = Covariance::Identity();
+    F(VM::idx::CX, VM::idx::VCX) = dt;
+    F(VM::idx::CY, VM::idx::VCY) = dt;
+    F(VM::idx::CZ, VM::idx::VCZ) = dt;
+    if (!VM::isBase(name)) {
+      const bool outpost_locked = name == ArmorName::Outpost && voter_.sign() != 0;
+      const double omega_z = outpost_locked
+        ? (voter_.sign() > 0 ? VM::kOutpostYawRate : -VM::kOutpostYawRate)
+        : x_[VM::idx::VYAW];
+      const double dphi = omega_z * dt;
+      const double c = std::cos(dphi);
+      const double s = std::sin(dphi);
+      // 右乘扰动下 R exp(δ) exp(ωz dt ez) = R' exp(Rz(-ωz dt) δ) exp(δω dt ez)
+      F(VM::idx::ROT_X, VM::idx::ROT_X) = c;
+      F(VM::idx::ROT_X, VM::idx::ROT_Y) = s;
+      F(VM::idx::ROT_Y, VM::idx::ROT_X) = -s;
+      F(VM::idx::ROT_Y, VM::idx::ROT_Y) = c;
+      if (outpost_locked) {
+        F(VM::idx::VYAW, VM::idx::VYAW) = 0.0;
+      } else {
+        F(VM::idx::ROT_Z, VM::idx::VYAW) = dt;
+      }
+    } else {
+      F(VM::idx::VYAW, VM::idx::VYAW) = 0.0;
+    }
+    covariance_ = F * covariance_ * F.transpose();
+    covariance_ = 0.5 * (covariance_ + covariance_.transpose());
+  }
   State next;
   motion(x_.data(), next.data());
   x_ = next;

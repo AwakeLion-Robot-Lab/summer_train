@@ -5,6 +5,7 @@
 
 #include <Eigen/Core>
 
+#include <optional>
 #include <vector>
 
 namespace L4Planning {
@@ -18,6 +19,8 @@ enum class ArmorType {
 struct PredictionRequest {
   L3Estimation::TargetState target; // L3 发布时刻的整车状态
   TimePoint target_time{};          // 需要预测到的绝对时刻
+  // 指定时仅展开单块装甲板，避免 MPC 百点采样重复计算其余三块板。
+  std::optional<int> only_armor_id{std::nullopt};
 };
 
 // 单块装甲板在预测时刻的运动状态。

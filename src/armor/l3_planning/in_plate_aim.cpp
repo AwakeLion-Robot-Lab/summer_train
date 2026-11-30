@@ -61,18 +61,33 @@ Eigen::Vector2d movementLimits(
       + radius * radius * std::max(0.0, covariance(L3Estimation::YAW, L3Estimation::YAW))
       + std::max(0.0, covariance(L3Estimation::HEIGHT_OFFSET, L3Estimation::HEIGHT_OFFSET));
   }
+  const Eigen::Vector3d normal = armor.rotation_world.col(0);
   const Eigen::Vector3d sight = armor.position_world - gun_origin_world;
-  const double facing = sight.norm() > 1e-6
-    ? std::clamp(armor.rotation_world.col(0).dot(sight.normalized()), 0.0, 1.0) : 0.0;
+  const double sight_norm = sight.norm();
+  const Eigen::Vector3d sight_dir =
+    sight_norm > 1e-6 ? Eigen::Vector3d(sight / sight_norm) : Eigen::Vector3d::Zero();
+  const double facing = sight_norm > 1e-6
+    ? std::clamp(normal.dot(sight_dir), 0.0, 1.0) : 0.0;
+  const double aim_ratio = config.aim_margin_ratio > 0.0
+    ? std::min(config.aim_margin_ratio, config.hit_margin_ratio)
+    : config.hit_margin_ratio;
   Eigen::Vector2d limits;
   const double width = armor.armor_type == ArmorType::Large
     ? config.large_width : config.small_width;
   for (int axis = 0; axis < 2; ++axis) {
+    if (facing <= 1e-6) {
+      limits[axis] = 0.0;
+      continue;
+    }
     const Eigen::Vector3d direction = armor.rotation_world.col(axis + 1);
-    const double variance = direction.dot(position_covariance * direction) + shape_variance;
+    // 沿弹丸视线与板面求交的线性化投影向量 w_a = e_a - ((e_a·s)/(n·s)) n：
+    // 与视线严格正交（消除单目深度误差沿射线方向的伪投影），并保留斜视透视缩放。
+    const double axis_facing = facing / std::hypot(facing, sight_dir.dot(direction));
+    const Eigen::Vector3d ray_axis = direction - (direction.dot(sight_dir) / facing) * normal;
+    const double variance = ray_axis.dot(position_covariance * ray_axis) + shape_variance;
     const double sigma = std::sqrt(std::max(0.0, variance));
-    const double half_size = 0.5 * (axis == 0 ? width : config.height) * config.hit_margin_ratio;
-    limits[axis] = std::max(0.0, half_size - config.edge_margin - config.uncertainty_sigma * sigma) * facing;
+    const double half_size = 0.5 * (axis == 0 ? width : config.height) * aim_ratio;
+    limits[axis] = std::max(0.0, half_size - config.edge_margin - config.uncertainty_sigma * sigma) * axis_facing;
   }
   return limits;
 }
@@ -92,10 +107,16 @@ bool validInPlateAimConfig(const InPlateAimConfig& c) noexcept
 {
   const auto positive = [](double x) { return std::isfinite(x) && x > 0.0; };
   const auto nonnegative = [](double x) { return std::isfinite(x) && x >= 0.0; };
+  const bool aim_ratio_ok = std::isfinite(c.aim_margin_ratio)
+    && (c.aim_margin_ratio == 0.0
+        || (c.aim_margin_ratio > 0.0 && c.aim_margin_ratio <= c.hit_margin_ratio));
+  const double effective_aim_ratio =
+    c.aim_margin_ratio > 0.0 ? c.aim_margin_ratio : c.hit_margin_ratio;
   return positive(c.small_width) && positive(c.large_width) && positive(c.height)
     && positive(c.hit_margin_ratio) && c.hit_margin_ratio <= 1.0
+    && aim_ratio_ok
     && nonnegative(c.edge_margin)
-    && c.edge_margin < 0.5 * std::min({c.small_width, c.large_width, c.height}) * c.hit_margin_ratio
+    && c.edge_margin < 0.5 * std::min({c.small_width, c.large_width, c.height}) * effective_aim_ratio
     && nonnegative(c.uncertainty_sigma) && nonnegative(c.lookahead)
     && positive(c.max_speed) && positive(c.max_acceleration) && positive(c.response_time)
     && nonnegative(c.direction_exit_rate) && positive(c.direction_enter_rate)
@@ -219,8 +240,9 @@ InPlateAimPoint queryInPlateAim(
   for (int axis = 0; axis < 2; ++axis) {
     desired[axis] = std::clamp(desired[axis], -result.limits[axis], result.limits[axis]);
   }
+  const double diag_sign = (desired.x() * desired.y() < -1e-9) ? -1.0 : 1.0;
   if (config.mode == InPlateAimMode::FixedDiagonal && result.limits.x() > 1e-9) {
-    desired.y() = desired.x() / result.limits.x() * result.limits.y();
+    desired.y() = diag_sign * desired.x() / result.limits.x() * result.limits.y();
   }
 
   const bool same_plate = state.armor_id == armor.armor_id;
@@ -255,7 +277,7 @@ InPlateAimPoint queryInPlateAim(
     speed += acceleration * dt;
   };
   if (config.mode == InPlateAimMode::FixedDiagonal && result.limits.minCoeff() > 1e-9) {
-    // 固定对角线使用单一进度，整个过渡始终位于该直线上。
+    // 固定对角线使用单一进度，斜率符号随下一块板相对高低自适应，过渡始终位于该直线上。
     double progress = offset.x() / result.limits.x();
     double speed = velocity.x() / result.limits.x();
     const double goal = desired.x() / result.limits.x();
@@ -265,8 +287,8 @@ InPlateAimPoint queryInPlateAim(
       advance(progress, speed, goal, config.max_speed / scale, config.max_acceleration / scale, dt);
       remaining -= dt;
     }
-    offset = result.limits * progress;
-    velocity = result.limits * speed;
+    offset = {result.limits.x() * progress, diag_sign * result.limits.y() * progress};
+    velocity = {result.limits.x() * speed, diag_sign * result.limits.y() * speed};
   } else {
     while (remaining > 1e-9) {
       const double dt = std::min(0.005, remaining);

@@ -87,9 +87,14 @@ std::optional<std::vector<ArmorCandidate>> generateArmorCandidates(
 
   Predictor predictor;
   BallisticSolver ballistic_solver;
+  // Independent/FixedDiagonal 模式的 queryInPlateAim 需要相邻板高度，其余模式单板预测即可。
+  const bool single_plate_query =
+    !config.in_plate_aim.enable
+    || config.in_plate_aim.mode == InPlateAimMode::Center
+    || config.in_plate_aim.mode == InPlateAimMode::Mpc;
   // 先把目标状态推进到预计出膛时刻，再从同一发射状态分别预测各装甲板。
   const PredictionResult launch_prediction =
-    predictor.predict({target_state, fire_time});
+    predictor.predict({target_state, fire_time, only_armor_id});
   if (!launch_prediction.valid) {
     return std::nullopt;
   }
@@ -104,6 +109,8 @@ std::optional<std::vector<ArmorCandidate>> generateArmorCandidates(
       request.gravity = config.gravity;
       request.enable_air_resistance = config.enable_air_resistance;
       request.linear_drag_coefficient = config.linear_drag_coefficient;
+      request.quadratic_drag_coefficient = config.quadratic_drag_coefficient;
+      request.muzzle_offset_barrel = config.muzzle_offset_barrel;
       request.initial_pitch = initial_pitch;
       return ballistic_solver.solve(request);
     };
@@ -129,12 +136,16 @@ std::optional<std::vector<ArmorCandidate>> generateArmorCandidates(
         Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
       double previous_yaw = std::numeric_limits<double>::quiet_NaN();
       double previous_pitch = std::numeric_limits<double>::quiet_NaN();
+      double prev_input_time = std::numeric_limits<double>::quiet_NaN();
+      double prev_output_time = std::numeric_limits<double>::quiet_NaN();
 
       for (int iteration = 1; iteration <= max_iterations; ++iteration) {
         const TimePoint impact_time =
           addSeconds(fire_time, current_fly_time);
+        const std::optional<int> predict_armor =
+          single_plate_query ? std::optional<int>{armor_id} : std::nullopt;
         const PredictionResult prediction =
-          predictor.predict({launch_state, impact_time});
+          predictor.predict({launch_state, impact_time, predict_armor});
         if (!prediction.valid) {
           break;
         }
@@ -191,18 +202,43 @@ std::optional<std::vector<ArmorCandidate>> generateArmorCandidates(
           break;
         }
 
+        // 割线加速不动点迭代 t = f(t)：利用前后两次斜率将线性收敛提升为超线性收敛，
+        // 斜率异常时安全回退到直接迭代 t_next = f(t)。
+        double next_fly_time = ballistic.fly_time;
+        if (std::isfinite(prev_input_time) && std::isfinite(prev_output_time)) {
+          const double dt_in = current_fly_time - prev_input_time;
+          if (std::abs(dt_in) > 1e-7) {
+            const double slope = (ballistic.fly_time - prev_output_time) / dt_in;
+            if (std::isfinite(slope) && std::abs(slope) < 0.7) {
+              const double secant =
+                current_fly_time - (ballistic.fly_time - current_fly_time) / (slope - 1.0);
+              if (std::isfinite(secant) && secant > 0.0
+                  && secant < 2.0 * ballistic.fly_time + 0.05) {
+                next_fly_time = secant;
+              }
+            }
+          }
+        }
+        prev_input_time = current_fly_time;
+        prev_output_time = ballistic.fly_time;
         previous_position = aim.position_world;
         previous_yaw = ballistic.yaw;
         previous_pitch = ballistic.pitch;
-        current_fly_time = ballistic.fly_time;
+        current_fly_time = next_fly_time;
       }
 
-      if (candidate.converged) {
+      const bool tightly_converged = candidate.converged
+        && candidate.fly_time_error <= 0.25 * fly_time_tolerance
+        && (candidate.position_error <= 0.25 * config.position_tolerance
+            || (angle_tolerance > 0.0 && candidate.angle_error <= 0.25 * angle_tolerance));
+      if (candidate.converged && !tightly_converged) {
         // 用收敛后的飞行时间再更新一次最终位姿和弹道，保持二者一致。
         const TimePoint final_impact_time =
           addSeconds(fire_time, candidate.ballistic.fly_time);
+        const std::optional<int> final_predict_armor =
+          single_plate_query ? std::optional<int>{armor_id} : std::nullopt;
         const PredictionResult final_prediction =
-          predictor.predict({launch_state, final_impact_time});
+          predictor.predict({launch_state, final_impact_time, final_predict_armor});
         const ArmorPose* final_armor = findArmor(final_prediction, armor_id);
         if (final_prediction.valid
             && final_armor != nullptr
@@ -337,6 +373,27 @@ std::optional<std::vector<ArmorCandidate>> generateArmorCandidates(
       // 弹道 pitch 向上为正，下位机右手系 Ry pitch 向下为正。
       candidate.aim_pitch_error =
         std::abs(candidate.ballistic.pitch + robot_state.rpy.pitch);
+      candidate.aim_yaw_slack = 0.0;
+      candidate.aim_pitch_slack = 0.0;
+      if (config.in_plate_aim.enable && config.in_plate_aim.mode == InPlateAimMode::Mpc
+          && candidate.aim.valid && candidate.aim.limits.maxCoeff() > 1e-6) {
+        const Eigen::Vector3d pb = world_to_barrel(candidate.aim.position_world);
+        const double horiz = std::hypot(pb.x(), pb.y());
+        const double slant = pb.norm();
+        if (horiz > 1e-3 && slant > 1e-3) {
+          const Eigen::Vector3d e_u = candidate.armor.rotation_world.col(1);
+          const Eigen::Vector3d e_v = candidate.armor.rotation_world.col(2);
+          const Eigen::Vector3d yaw_dir(-pb.y() / horiz, pb.x() / horiz, 0.0);
+          const double yaw_reach =
+            std::abs(yaw_dir.dot(e_u)) * candidate.aim.limits.x() +
+            std::abs(yaw_dir.dot(e_v)) * candidate.aim.limits.y();
+          const double pitch_reach =
+            std::abs(e_u.z()) * candidate.aim.limits.x() +
+            std::abs(e_v.z()) * candidate.aim.limits.y();
+          candidate.aim_yaw_slack = std::atan2(yaw_reach, horiz);
+          candidate.aim_pitch_slack = std::atan2(pitch_reach, slant);
+        }
+      }
       candidate.aim_angle_error =
         std::hypot(candidate.aim_yaw_error, candidate.aim_pitch_error);
       const double aim_cost_good_angle =

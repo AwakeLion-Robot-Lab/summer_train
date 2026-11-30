@@ -1,6 +1,8 @@
 #include "sensor/camera/camera.hpp"
 
+#include <cmath>
 #include <stdexcept>
+#include <string>
 
 #include "hikrobot/hikrobot.hpp"
 #include "l5_telemetry/logger.hpp"
@@ -27,7 +29,19 @@ Camera::Camera(const std::string &config_path) {
 
   if (camera_name == "hikrobot") {
     const auto gain = tools::read<double>(config, "gain");
-    camera_ = std::make_unique<io::HikRobot>(exposure_ms, gain, vid_pid);
+    double readout_delay_ms = 0.0;
+    if (const auto node = config["readout_delay_ms"]) {
+      readout_delay_ms = node.as<double>();
+      if (!std::isfinite(readout_delay_ms) || readout_delay_ms < 0.0) {
+        throw std::runtime_error("camera readout_delay_ms must be finite and >= 0");
+      }
+    }
+    std::string balance_white_mode = "once";
+    if (const auto node = config["balance_white_mode"]) {
+      balance_white_mode = node.as<std::string>();
+    }
+    camera_ = std::make_unique<io::HikRobot>(
+        exposure_ms, gain, vid_pid, readout_delay_ms, std::move(balance_white_mode));
     return;
   }
 

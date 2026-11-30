@@ -436,12 +436,14 @@ double PnpSolver::yaw_cost(const Armor &armor, double yaw) const {
 }
 
 void PnpSolver::optimize_yaw(Armor &armor) const {
-  // 以枪管 yaw 为中心、左右各 70° 按 1° 枚举，取代价最小的一个；代价相同时
-  // 保留先遇到的。
-  const double barrel_yaw =
-    L6Telemetry::eulers(R_barrel2world_, 2, 1, 0)[0];
+  // 以目标世界系方位角（视线方向）为中心、左右各 70° 按 1° 枚举，避免目标
+  // 偏离画面中心时搜索窗口不对称；距离过近时退回枪管 yaw。
+  const double horizontal_norm = std::hypot(armor.xyz_in_world.x(), armor.xyz_in_world.y());
+  const double center_yaw = horizontal_norm > 1e-6
+    ? std::atan2(armor.xyz_in_world.y(), armor.xyz_in_world.x())
+    : L6Telemetry::eulers(R_barrel2world_, 2, 1, 0)[0];
   const double yaw0 = L6Telemetry::limit_rad(
-    barrel_yaw - kYawSearchRangeDegrees / 2.0 * CV_PI / 180.0);
+    center_yaw - kYawSearchRangeDegrees / 2.0 * CV_PI / 180.0);
 
   double min_error = 1e10;
   double best_yaw = armor.ypr_in_world[0];

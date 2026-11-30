@@ -230,6 +230,16 @@ void OpenVinoBackend::load(const InferenceModelConfig& config)
       compile_properties.emplace(
         ov::hint::enable_hyper_threading.name(), *config.enable_hyper_threading);
     }
+  } else {
+    // 核显/异构插件首次编译 OpenCL 内核较慢，启用磁盘缓存缩短后续启动耗时。
+    std::error_code ec;
+    const auto cache_dir = std::filesystem::temp_directory_path(ec) / "newvision_ov_cache";
+    if (!ec) {
+      std::filesystem::create_directories(cache_dir, ec);
+      if (!ec) {
+        compile_properties.emplace(ov::cache_dir.name(), cache_dir.string());
+      }
+    }
   }
 
   ov::CompiledModel compiled_model =

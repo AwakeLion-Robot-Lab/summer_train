@@ -1,4 +1,5 @@
 #include "runtime/auto_aim_runtime.hpp"
+#include "runtime/async_display.hpp"
 #include "runtime/pose_detection_schedule.hpp"
 #include "runtime/pose_roi.hpp"
 #include "runtime/single_frame_pipeline.hpp"
@@ -8,6 +9,7 @@
 #include "l1_perception/armor.hpp"
 #include "l1_perception/armor/armor_detector.hpp"
 #include "l2_estimation/armor/eskf_tracker.hpp"
+#include "l3_planning/bullet_speed_estimator.hpp"
 #include "l3_planning/planner.hpp"
 #include "l3_planning/planner_config.hpp"
 #include "l4_control/controller.hpp"
@@ -260,14 +262,17 @@ void processArmorVision(ArmorVisionPacket& packet,
       image_pose, timestamp, frame.size(), armor_detector.net_aspect_ratio());
     // Validate the entire original ROI, not just detected corners (a missed plate
     // has no corners to check). No recursion: at most one corrected inference.
-    const bool repair = !runtime::coversPoseRoi(*net_roi, aligned_roi) ||
-      !has_enemy(perception.armors);
-    frame_timing.pose_roi_repair = repair;
-    if (repair) {
+    const bool roi_miss = !runtime::coversPoseRoi(*net_roi, aligned_roi);
+    const bool empty_pass = !has_enemy(perception.armors);
+    const bool need_repair = roi_miss || (empty_pass && *net_roi != aligned_roi);
+    frame_timing.pose_roi_repair = need_repair;
+    if (need_repair) {
       net_roi = aligned_roi;
       perception = detect(net_roi);
     }
-    overlap->finishAttempt(repair);
+    // 仅在几何越界或回退 aligned_roi 找回敌方板时记作预估失败，避免真实遮挡误触发冷却。
+    const bool provisional_failed = roi_miss || (need_repair && has_enemy(perception.armors));
+    overlap->finishAttempt(provisional_failed);
   }
   if (tracker && tracker->ready() && detect_before_pose) {
     auto candidates = perception.armors;
@@ -470,8 +475,10 @@ void AutoAimRuntime::run() {
   // 叠加层默认关闭：imshow 的耗时会计进 image_to_plan，而且比赛用的机器
   // 没有显示器，无条件 namedWindow 会直接抛。
   const bool overlay_enabled = auto_aim_config.debug.overlay;
+  const int overlay_every = std::max(1, auto_aim_config.debug.overlay_every);
+  std::unique_ptr<AsyncDisplayWindow> display;
   if (overlay_enabled) {
-    cv::namedWindow("auto_aim", cv::WINDOW_NORMAL);
+    display = std::make_unique<AsyncDisplayWindow>("auto_aim");
   }
   std::uint64_t frame_index = 0;
   L6Telemetry::FpsCounter frame_rate(std::chrono::milliseconds(500));
@@ -500,6 +507,8 @@ void AutoAimRuntime::run() {
                       static_cast<int>(auto_aim_config.mode), L1Sensor::toString(selected_mode));
   std::uint64_t plan_reject_count = 0;
   bool using_default_bullet_speed = false;
+  L4Planning::BulletSpeedEstimator bullet_speed_estimator(
+    planner_tuning.default_bullet_speed, planner_tuning.bullet_speed_filter);
   Clock::time_point last_pitch_diagnostic_log{};
   Clock::time_point last_fire_diagnostic_log{};
   std::uint64_t fire_diagnostic_frames = 0;
@@ -543,6 +552,9 @@ void AutoAimRuntime::run() {
   }
   std::uint64_t stale_results = 0;
   PerformanceWindow performance;
+  double plan_control_ema_ms = 0.0;
+  bool has_plan_control_ema = false;
+  Clock::time_point last_plan_time{};
 
   cv::Mat frame;
   std::chrono::steady_clock::time_point timestamp;
@@ -551,6 +563,7 @@ void AutoAimRuntime::run() {
   try {
     while (running_) {
       const auto loop_started = Clock::now();
+      const bool draw_this_frame = overlay_enabled && (frame_index % overlay_every == 0);
       frame_timing = {};
       std::optional<ArmorVisionPacket> armor_packet;
       if (auto_aim_config.mode == AimMode::Armor) {
@@ -615,7 +628,7 @@ void AutoAimRuntime::run() {
                               perception.armors.size());
           last_armor_detection_only_log = Clock::now();
         }
-        if (overlay_enabled && frame_index % auto_aim_config.debug.overlay_every == 0) {
+        if (draw_this_frame) {
           const auto draw_started = Clock::now();
           // 没有敌方颜色时显示所有网络检出，仅供查看，不进入跟踪与规划。
           L6Telemetry::drawArmorDetections(frame, perception.armors);
@@ -642,26 +655,46 @@ void AutoAimRuntime::run() {
             if (aiming) {
               // L4/L5 保留 Bruce0178 分支现有实现：固定窗口选板、弹道迭代与
               // 开火闸门均不被目标分支覆盖。
-              const auto plan_time = std::chrono::steady_clock::now();
+              const auto plan_start = std::chrono::steady_clock::now();
+              const auto fresh_state = serial.latestState();
+              const auto& effective_state = fresh_state ? *fresh_state : *state;
               const auto actual_pose = serial.latestGimbalPose();
+              // 规划与控制耗时以平滑前馈计入规划时刻，并保持单调不倒退。
+              const auto plan_lead = std::chrono::duration_cast<Clock::duration>(
+                std::chrono::duration<double, std::milli>(
+                  std::clamp(plan_control_ema_ms, 0.0, 15.0)));
+              const auto plan_time = std::max(plan_start + plan_lead, last_plan_time);
+              last_plan_time = plan_time;
               planner_context.planning_time = plan_time;
-              auto planning_state = *state;
+              auto planning_state = effective_state;
               planning_state.timestamp = plan_time;
-              const bool mcu_bullet_speed_valid =
-                std::isfinite(state->bullet_speed) && state->bullet_speed > 0.0;
-              if (!mcu_bullet_speed_valid) {
-                planning_state.bullet_speed = planner_tuning.default_bullet_speed;
+              if (actual_pose) {
+                const Eigen::Vector3d ypr =
+                  L6Telemetry::eulers(actual_pose->toRotationMatrix(), 2, 1, 0);
+                planning_state.rpy.yaw = ypr[0];
+                planning_state.rpy.pitch = ypr[1];
+                planning_state.rpy.roll = ypr[2];
+              }
+              const auto speed_update =
+                bullet_speed_estimator.update(effective_state.bullet_speed);
+              planning_state.bullet_speed = speed_update.speed;
+              if (speed_update.sample_rejected) {
+                L6Telemetry::logWarn(
+                  "rejected abnormal MCU bullet speed", effective_state.bullet_speed,
+                  "m/s; keeping filtered speed", speed_update.speed, "m/s");
+              }
+              if (speed_update.using_fallback) {
                 if (!using_default_bullet_speed) {
                   L6Telemetry::logWarn(
-                    "invalid MCU bullet speed", state->bullet_speed,
+                    "invalid MCU bullet speed", effective_state.bullet_speed,
                     "; using configured fallback for tracking and firing",
                     planner_tuning.default_bullet_speed, "m/s");
                 }
               } else if (using_default_bullet_speed) {
                 L6Telemetry::logInfo(
-                  "MCU bullet speed recovered", state->bullet_speed, "m/s");
+                  "MCU bullet speed recovered", speed_update.speed, "m/s");
               }
-              using_default_bullet_speed = !mcu_bullet_speed_valid;
+              using_default_bullet_speed = speed_update.using_fallback;
               const bool effective_bullet_speed_valid =
                 std::isfinite(planning_state.bullet_speed) &&
                 planning_state.bullet_speed > 0.0;
@@ -670,13 +703,19 @@ void AutoAimRuntime::run() {
               if (!plan.valid) {
                 ++plan_reject_count;
               }
+              const bool compute_hit_diagnostics = overlay_enabled || plotter.has_value();
               command = controller.update(
                 target, track_state, plan, actual_pose,
-                effective_bullet_speed_valid);
+                effective_bullet_speed_valid, compute_hit_diagnostics);
               if (command) {
                 sendCommand(*command);
               }
-              frame_timing.plan_control_ms = milliseconds(Clock::now(), plan_time);
+              frame_timing.plan_control_ms = milliseconds(Clock::now(), plan_start);
+              const double measured_ms = std::clamp(frame_timing.plan_control_ms, 0.0, 15.0);
+              plan_control_ema_ms = has_plan_control_ema
+                ? 0.75 * plan_control_ema_ms + 0.25 * measured_ms
+                : measured_ms;
+              has_plan_control_ema = true;
 
               // 分开记录几何角、弹道和最终命令，避免把抬枪过高直接归因于弹道。
               // 角度统一为向上正；queued 包含串口偏置，feedback 来自最新枪口姿态。
@@ -788,8 +827,7 @@ void AutoAimRuntime::run() {
               telemetry["pipeline"] = pipelineTiming(frame_timing, serial);
               (void)plotter->send(telemetry);
             }
-            if (overlay_solver && armor_packet->has_tracker &&
-                frame_index % auto_aim_config.debug.overlay_every == 0) {
+            if (draw_this_frame && overlay_solver && armor_packet->has_tracker) {
               const auto draw_started = Clock::now();
               overlay_solver->set_R_world_barrel(image_pose);
               L6Telemetry::drawAimOverlay(
@@ -953,18 +991,25 @@ void AutoAimRuntime::run() {
       ++frame_index;
       /******************************* debug ********************************/
       if (overlay_enabled) {
-        const auto draw_started = Clock::now();
-        L6Telemetry::drawImageCenter(frame);
-        L6Telemetry::drawFpsOverlay(frame, frame_rate.update());
-        frame_timing.draw_ms += milliseconds(Clock::now(), draw_started);
-        const auto display_started = Clock::now();
-        cv::imshow("auto_aim", frame);
-        const int key = cv::waitKey(1);
-        frame_timing.display_ms = milliseconds(Clock::now(), display_started);
-        if ((key == 's' || key == 'S') && auto_aim_config.mode != AimMode::Armor)
-          save_rune_frame = true;
-        if (key == 27 || key == 'q' || key == 'Q') {
-          running_ = false;
+        const double fps = frame_rate.update();
+        if (draw_this_frame) {
+          const auto draw_started = Clock::now();
+          L6Telemetry::drawImageCenter(frame);
+          L6Telemetry::drawFpsOverlay(frame, fps);
+          frame_timing.draw_ms += milliseconds(Clock::now(), draw_started);
+          const auto display_started = Clock::now();
+          if (display) {
+            display->submit(std::move(frame));
+          }
+          frame_timing.display_ms = milliseconds(Clock::now(), display_started);
+        }
+        if (display) {
+          if (display->takeSaveRequested() && auto_aim_config.mode != AimMode::Armor) {
+            save_rune_frame = true;
+          }
+          if (display->quitRequested()) {
+            running_ = false;
+          }
         }
       }
       frame_timing.loop_ms = milliseconds(Clock::now(), loop_started);
@@ -997,9 +1042,7 @@ void AutoAimRuntime::run() {
       active_camera_.reset();
     }
   }
-  if (overlay_enabled) {
-    cv::destroyWindow("auto_aim");
-  }
+  display.reset();
 }
 
 void AutoAimRuntime::stop() {
@@ -1052,6 +1095,7 @@ nlohmann::json telemetryFrame(
     data["gimbal"]["pitch"] = ypr[1] * kRadToDeg;
   }
   data["gimbal"]["bullet_speed"] = state.bullet_speed;
+  data["gimbal"]["bullet_speed_filtered"] = plan.bullet_speed;
   data["gimbal"]["heat"] = state.heat;
 
   data["serial"]["rx"] = serial.receivedStateCount();
@@ -1150,6 +1194,13 @@ nlohmann::json telemetryFrame(
     data["aim"]["pitch"] = command_pitch * kRadToDeg;
   }
   data["aim"]["armor_id"] = plan.armor_id;
+  data["aim"]["using_mpc"] = plan.using_MPC ? 1 : 0;
+  data["aim"]["mpc_feasible"] = plan.mpc_aim_feasible ? 1 : 0;
+  data["aim"]["u_mm"] = plan.in_plate_aim.offset.x() * 1e3;
+  data["aim"]["v_mm"] = plan.in_plate_aim.offset.y() * 1e3;
+  data["aim"]["limit_u_mm"] = plan.in_plate_aim.limits.x() * 1e3;
+  data["aim"]["limit_v_mm"] = plan.in_plate_aim.limits.y() * 1e3;
+  data["aim"]["direction"] = plan.in_plate_aim.direction;
 
   // delay: 五段延迟链。绝不合并成一个标量——上车标定 send_to_control 时
   // 要能看出是哪一段在变。
@@ -1184,6 +1235,10 @@ nlohmann::json telemetryFrame(
   data["fire"]["hit_fly_time_ms"] = fire.predicted_fly_time * 1e3;
   data["fire"]["tol_yaw"] = fire.tolerance.yaw * kRadToDeg;
   data["fire"]["tol_pitch"] = fire.tolerance.pitch * kRadToDeg;
+  data["fire"]["tol_yaw_pos"] = fire.tolerance.yaw_pos * kRadToDeg;
+  data["fire"]["tol_yaw_neg"] = fire.tolerance.yaw_neg * kRadToDeg;
+  data["fire"]["tol_pitch_pos"] = fire.tolerance.pitch_pos * kRadToDeg;
+  data["fire"]["tol_pitch_neg"] = fire.tolerance.pitch_neg * kRadToDeg;
   data["fire"]["reason"] =
     fire.reasons.empty() ? -1 : static_cast<int>(fire.reasons.front());
   data["fire"]["reason_count"] = static_cast<int>(fire.reasons.size());

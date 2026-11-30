@@ -1,5 +1,6 @@
 #pragma once
 
+#include "armor/l3_planning/bullet_speed_estimator.hpp"
 #include "armor/l3_planning/planner_config.hpp"
 #include "rune/f1-observation/image_refiner.hpp"
 #include "rune/f1-observation/scut_contour_detector.hpp"
@@ -51,6 +52,7 @@ private:
   Rune::ImageRefiner image_refiner_;
   Rune::Processor processor_;
   L4Planning::PlannerTuning tuning_;
+  L4Planning::BulletSpeedEstimator bullet_speed_estimator_;
   double max_feedback_age_s_;
   Rune::Command command_;
 };

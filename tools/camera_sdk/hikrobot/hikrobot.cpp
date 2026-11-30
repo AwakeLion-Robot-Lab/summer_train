@@ -7,17 +7,23 @@
 #define NEWVISION_HAS_LIBUSB 0
 #endif
 
+#include <algorithm>
+#include <cmath>
 #include <unordered_map>
+#include <utility>
 
 #include "l5_telemetry/logger.hpp"
 
 using namespace std::chrono_literals;
 
 namespace io {
-HikRobot::HikRobot(double exposure_ms, double gain, const std::string &vid_pid)
-    : exposure_us_(exposure_ms * 1e3), gain_(gain), daemon_quit_(false),
-      capturing_(false), capture_quit_(false), handle_(nullptr), vid_(-1),
-      pid_(-1) {
+HikRobot::HikRobot(double exposure_ms, double gain, const std::string &vid_pid,
+                   double readout_delay_ms, std::string balance_white_mode)
+    : exposure_us_(exposure_ms * 1e3), gain_(gain),
+      readout_delay_us_(std::max(0.0, readout_delay_ms) * 1e3),
+      balance_white_mode_(std::move(balance_white_mode)),
+      daemon_quit_(false), capturing_(false), capture_quit_(false),
+      handle_(nullptr), vid_(-1), pid_(-1) {
   set_vid_pid(vid_pid);
 #if NEWVISION_HAS_LIBUSB
   if (libusb_init(NULL))
@@ -67,7 +73,15 @@ bool HikRobot::read(cv::Mat &img,
     return false;
   }
 
-  img = data.img;
+  // Bayer 去马赛克推迟到消费端，被 LatestBuffer 覆盖的旧帧不做无用转换。
+  try {
+    cv::cvtColor(data.raw_bayer, img, data.conversion);
+  } catch (const cv::Exception &e) {
+    L6Telemetry::logWarn("HikRobot color conversion failed", e.what());
+    img.release();
+    timestamp = {};
+    return false;
+  }
   timestamp = data.timestamp;
   return true;
 }
@@ -115,7 +129,16 @@ void HikRobot::capture_start() {
     return;
   }
 
-  set_enum_value("BalanceWhiteAuto", MV_BALANCEWHITE_AUTO_CONTINUOUS);
+  unsigned int wb_mode = MV_BALANCEWHITE_AUTO_ONCE;
+  if (balance_white_mode_ == "off") {
+    wb_mode = MV_BALANCEWHITE_AUTO_OFF;
+  } else if (balance_white_mode_ == "continuous") {
+    wb_mode = MV_BALANCEWHITE_AUTO_CONTINUOUS;
+  } else if (balance_white_mode_ != "once") {
+    L6Telemetry::logWarn("Unknown HikRobot balance_white_mode; falling back to once",
+                         balance_white_mode_);
+  }
+  set_enum_value("BalanceWhiteAuto", wb_mode);
   set_enum_value("ExposureAuto", MV_EXPOSURE_AUTO_MODE_OFF);
   set_enum_value("GainAuto", MV_GAIN_MODE_OFF);
   set_float_value("ExposureTime", exposure_us_);
@@ -166,15 +189,14 @@ void HikRobot::capture_start() {
       // 也无法从 SDK 问出来。海康的 stFrameInfo.nHostTimeStamp 本来是更好的
       // 来源，jlu 试过又退回去了（hikrobot.cpp:194 "硬件时间戳似乎两帧才更新
       // 一次，有点怪"），所以这里不用它。
-      const auto half_exposure = std::chrono::microseconds(
-          static_cast<long long>(exposure_us_ / 2.0));
-      auto timestamp = std::chrono::steady_clock::now() - half_exposure;
-      cv::Mat img(cv::Size(raw.stFrameInfo.nWidth, raw.stFrameInfo.nHeight),
-                  CV_8U, raw.pBufAddr);
+      const auto timestamp_offset = std::chrono::microseconds(
+          static_cast<long long>(std::llround(exposure_us_ * 0.5 + readout_delay_us_)));
+      auto timestamp = std::chrono::steady_clock::now() - timestamp_offset;
+      cv::Mat raw_view(cv::Size(raw.stFrameInfo.nWidth, raw.stFrameInfo.nHeight),
+                       CV_8U, raw.pBufAddr);
 
       const auto &frame_info = raw.stFrameInfo;
       auto pixel_type = frame_info.enPixelType;
-      cv::Mat dst_image;
       // L1 对上层统一输出 OpenCV 的 BGR。MindVision 同样配置为 BGR，L2 因此不需要
       // 根据相机品牌猜测通道顺序，也不会把红蓝装甲板识别反。
       //
@@ -198,15 +220,8 @@ void HikRobot::capture_start() {
         break;
       }
 
-      try {
-        cv::cvtColor(img, dst_image, conversion->second);
-      } catch (const cv::Exception &e) {
-        L6Telemetry::logWarn("HikRobot color conversion failed", e.what());
-        MV_CC_FreeImageBuffer(handle_, &raw);
-        break;
-      }
-
-      img = dst_image;
+      // 采集线程只做单通道 Bayer 浅拷贝并尽快归还 SDK 缓冲，避免对被丢弃帧做去马赛克。
+      cv::Mat raw_bayer = raw_view.clone();
 
       ret = MV_CC_FreeImageBuffer(handle_, &raw);
       if (ret != MV_OK) {
@@ -214,7 +229,7 @@ void HikRobot::capture_start() {
         break;
       }
 
-      if (!buffer.write({img, timestamp})) {
+      if (!buffer.write({std::move(raw_bayer), conversion->second, timestamp})) {
         break;
       }
     }
