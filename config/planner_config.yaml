@@ -117,7 +117,7 @@ selection:
 # 独立板内瞄点策略。尺寸沿用现有火控值，属于有效受击面，非视觉灯条高度。
 # 实车确认尺寸后再调大偏移；预测方差大时会自动退回板心。
 in_plate_aim:
-  enable: true
+  enable: false
   # 对照模式：center / fixed_diagonal / independent / mpc。
   # mpc 联合选择板内瞄点和云台运动；MPC 不可用时回退板心直瞄。
   mode: mpc

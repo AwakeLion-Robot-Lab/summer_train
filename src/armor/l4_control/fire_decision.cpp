@@ -186,6 +186,21 @@ FireDecision FireDecider::decide(const FireInput& input) const
     reject(RejectReason::OutsideHitWindow);
   }
 
+  // 跟随和提前预测继续输出；尚未确定的独立高度不能获得开火资格。
+  if (input.target && input.target->armor_num() == 4 && plan.armor_id > 0 && plan.armor_id < 4) {
+    namespace VM = L3Estimation::VehicleModel;
+    const int index = VM::armorHeightIndex(plan.armor_id,4,input.target->name);
+    auto predicted = input.target->snapshot();
+    if (plan.impact_time >= predicted.t()) predicted.predict(plan.impact_time);
+    const double variance = predicted.covariance()(index,index);
+    double half_height = 0.5 * config_.armor_height * config_.hit_margin_ratio;
+    if (plan.armor_geometry_valid) half_height = std::min(half_height,plan.hit_half_height);
+    if (!std::isfinite(variance) || variance < 0 || !std::isfinite(half_height) ||
+        half_height <= 0 || 2.0 * std::sqrt(variance) >= half_height) {
+      reject(RejectReason::HeightUncertain);
+    }
+  }
+
   if (!std::isfinite(input.actual_yaw) || !std::isfinite(input.actual_pitch)) {
     reject(RejectReason::NonFinite);
     return decision;

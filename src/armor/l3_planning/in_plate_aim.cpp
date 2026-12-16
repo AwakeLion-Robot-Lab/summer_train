@@ -48,18 +48,19 @@ Eigen::Vector2d movementLimits(
     const bool second = target.armor_count == 4 && armor.armor_id % 2 != 0;
     jacobian.col(second ? VM::idx::LOG_R2 : VM::idx::LOG_R1) =
       rotation * Eigen::Vector3d{local.x(), local.y(), 0.0};
-    if (second) jacobian.col(VM::idx::HEIGHT) = rotation.col(2);
-    if (filter.name == L3Estimation::ArmorName::Outpost && armor.armor_id > 0) {
-      jacobian.col(armor.armor_id == 1 ? VM::idx::OUTPOST_DZ1 : VM::idx::OUTPOST_DZ2) = rotation.col(2);
-    }
+    const int height_index = VM::armorHeightIndex(armor.armor_id,target.armor_count,filter.name);
+    if (height_index >= 0) jacobian.col(height_index) = rotation.col(2);
     position_covariance = jacobian * filter.covariance() * jacobian.transpose();
   } else {
     const double radius = (armor.position_world - target.center).norm();
     // 数值兼容入口：保守覆盖未展开的半径、角度和高度差误差。
     shape_variance = std::max(0.0, covariance(L3Estimation::RADIUS, L3Estimation::RADIUS))
       + std::max(0.0, covariance(L3Estimation::RADIUS_OFFSET, L3Estimation::RADIUS_OFFSET))
-      + radius * radius * std::max(0.0, covariance(L3Estimation::YAW, L3Estimation::YAW))
-      + std::max(0.0, covariance(L3Estimation::HEIGHT_OFFSET, L3Estimation::HEIGHT_OFFSET));
+      + radius * radius * std::max(0.0, covariance(L3Estimation::YAW, L3Estimation::YAW));
+    if (target.armor_count == 4 && armor.armor_id > 0) {
+      const int height_index = L3Estimation::HEIGHT_OFFSET + armor.armor_id - 1;
+      shape_variance += std::max(0.0,covariance(height_index,height_index));
+    }
   }
   const Eigen::Vector3d normal = armor.rotation_world.col(0);
   const Eigen::Vector3d sight = armor.position_world - gun_origin_world;

@@ -65,6 +65,7 @@ EskfTarget::EskfTarget(
   if (target_name != ArmorName::Outpost) {
     x_[VM::idx::LOG_R2] = std::log(safe_radius);
     x_[VM::idx::HEIGHT] = height_offset;
+    x_[VM::idx::HEIGHT3] = height_offset;
   }
 
   t_ = TimePoint{};
@@ -96,6 +97,8 @@ void EskfTarget::reset(
   p0.diagonal()[VM::idx::LOG_R1] = p0.diagonal()[VM::idx::P1] =
     p0.diagonal()[VM::idx::P2] = 1.0;
   p0.diagonal()[VM::idx::VYAW] = 100.0;
+  // 未观测的装甲板高度保留独立先验不确定度，观测后由滤波更新收缩。
+  p0.diagonal()[VM::idx::HEIGHT2] = p0.diagonal()[VM::idx::HEIGHT3] = 1.0;
 
   // 由这块板的位姿反推整车位姿：T_car = T_armor · (T_armor^car)⁻¹。
   //

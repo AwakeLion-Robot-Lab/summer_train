@@ -33,13 +33,15 @@ std::optional<L3Estimation::TargetState> toL4TargetState(
   if (snapshot.armor_count == 4) {
     snapshot.radius_offset = state[9] - state[8];
     snapshot.height_offset = state[10];
+    snapshot.height_offset_2 = state[L3Estimation::VehicleModel::idx::HEIGHT2];
+    snapshot.height_offset_3 = state[L3Estimation::VehicleModel::idx::HEIGHT3];
   } else {
     snapshot.radius_offset = 0.0;
     snapshot.height_offset = 0.0;
     snapshot.three_armor_height_offsets = {0.0, state[9], state[10]};
   }
 
-  // 把 ESKF 的误差状态协方差投影到 L4 的十一维接口。半径在 ESKF 内部为
+  // 把 ESKF 的误差状态协方差投影到 L4 的十三维接口。半径在 ESKF 内部为
   // log(r)，L4 使用线性半径及 r2-r1，因此这里显式乘雅可比。
   Eigen::Matrix<double, L3Estimation::STATE_DIM,
                 L3Estimation::EskfTarget::kStateSize> jacobian =
@@ -53,6 +55,8 @@ std::optional<L3Estimation::TargetState> toL4TargetState(
     jacobian(L3Estimation::RADIUS_OFFSET, 8) = -state[8];
     jacobian(L3Estimation::RADIUS_OFFSET, 9) = state[9];
     jacobian(L3Estimation::HEIGHT_OFFSET, 10) = 1.0;
+    jacobian(L3Estimation::HEIGHT_OFFSET_2, L3Estimation::VehicleModel::idx::HEIGHT2) = 1.0;
+    jacobian(L3Estimation::HEIGHT_OFFSET_3, L3Estimation::VehicleModel::idx::HEIGHT3) = 1.0;
   }
   snapshot.covariance =
     jacobian * target->covariance() * jacobian.transpose();

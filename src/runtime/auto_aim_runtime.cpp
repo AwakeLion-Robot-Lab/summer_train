@@ -340,6 +340,11 @@ L2Perception::ArmorDetector makeArmorDetector(
 /********************************** debug **********************************/
 // 调试遥测的前向声明，定义在本文件末尾的 debug 段。放在那里是为了让 run()
 // 的主流程从上往下读不被打断——遥测不参与瞄准链路，整段删掉也不影响自瞄。
+void writeGimbalAndCommandTelemetry(
+  nlohmann::json& data,
+  const std::optional<Eigen::Quaterniond>& q_world_barrel,
+  const std::optional<L1Sensor::SerialCommand>& sent_command);
+
 nlohmann::json telemetryFrame(
   const std::optional<Eigen::Quaterniond>& q_world_barrel,
   const L1Sensor::RobotState& state,
@@ -353,7 +358,9 @@ nlohmann::json telemetryFrame(
   std::chrono::steady_clock::time_point timestamp,
   int detect_count,
   std::uint64_t tracker_resets,
-  std::uint64_t plan_rejects);
+  std::uint64_t plan_rejects,
+  const std::optional<L1Sensor::SerialCommand>& sent_command = std::nullopt,
+  std::optional<std::chrono::steady_clock::time_point> telemetry_time = std::nullopt);
 /********************************** debug **********************************/
 
 } // namespace
@@ -447,12 +454,19 @@ void AutoAimRuntime::run() {
   // 规划失败时不能只是“不更新命令”：上一条 shoot=true 在
   // command_timeout 内仍可能被重复发送。这里保留最后角度并立即关火。
   std::optional<L1Sensor::SerialCommand> last_command;
+  std::optional<L1Sensor::SerialCommand> last_mcu_command;
   const auto sendCommand = [&](const L1Sensor::SerialCommand& command,
                                bool single_shoot = false) {
     if (serial_started) {
       serial.updateCommand(command, single_shoot);
       frame_timing.queued_at = Clock::now();
       last_command = command;
+      constexpr double kDegToRad = std::numbers::pi / 180.0;
+      auto mcu_command = command;
+      mcu_command.yaw = L6Telemetry::limit_rad(
+        mcu_command.yaw + serial_config.command_yaw_offset_deg * kDegToRad);
+      mcu_command.pitch += serial_config.command_pitch_offset_deg * kDegToRad;
+      last_mcu_command = mcu_command;
     }
   };
   const auto sendSafeHold = [&]() {
@@ -820,10 +834,16 @@ void AutoAimRuntime::run() {
             }
             if (plotter) {
               static const std::vector<L3Estimation::Armor> kNoObservations;
+              const auto telemetry_time = Clock::now();
+              const auto telemetry_pose = serial.latestGimbalPose();
+              const auto latest_state = serial.latestState();
               auto telemetry = telemetryFrame(
-                image_pose, *state, kNoObservations, target, track_state, plan,
+                telemetry_pose ? telemetry_pose : image_pose,
+                latest_state ? *latest_state : *state,
+                kNoObservations, target, track_state, plan,
                 controller.lastDecision(), command.has_value(), serial, timestamp,
-                armor_packet->match_count, armor_packet->tracker_drops, plan_reject_count);
+                armor_packet->match_count, armor_packet->tracker_drops,
+                plan_reject_count, last_mcu_command, telemetry_time);
               telemetry["pipeline"] = pipelineTiming(frame_timing, serial);
               (void)plotter->send(telemetry);
             }
@@ -953,10 +973,16 @@ void AutoAimRuntime::run() {
               sendSafeHold();
             }
             if (plotter) {
+              const auto telemetry_time = Clock::now();
+              const auto telemetry_pose = serial.latestGimbalPose();
               nlohmann::json telemetry{
-                  {"t", std::chrono::duration<double>(timestamp.time_since_epoch()).count()},
+                  {"t", std::chrono::duration<double>(telemetry_time.time_since_epoch()).count()},
                   {"mode", static_cast<int>(auto_aim_config.mode)},
                   {"pipeline", pipelineTiming(frame_timing, serial)}};
+              writeGimbalAndCommandTelemetry(
+                telemetry,
+                telemetry_pose ? telemetry_pose : input.q_world_barrel,
+                last_mcu_command);
               (void)plotter->send(telemetry);
             }
             if (overlay_enabled && frame_index % auto_aim_config.debug.overlay_every == 0) {
@@ -1063,9 +1089,41 @@ void AutoAimRuntime::stop() {
 // 以下只服务调试，不参与瞄准链路。debug.plot 关闭时一次都不会被调用。
 namespace {
 
-// PlotJuggler 遥测。**分节点是硬要求**：实测云台姿态 gimbal/ 和规划出的云台
-// 姿态 aim/ 必须落在曲线树的不同分支上，否则"跟随误差"这类靠两条曲线相减
-// 看出来的量根本没法读；同理观测 obs/ 与滤波结果 ekf/ 也不能混在一层。
+// 写入实时云台实际姿态 gimbal/ 与实际下发给下位机的控制指令 cmd/。
+// 两者均使用 degree 且 pitch 统一按向上为正，同图即可直接观察云台跟随拟合。
+void writeGimbalAndCommandTelemetry(
+  nlohmann::json& data,
+  const std::optional<Eigen::Quaterniond>& q_world_barrel,
+  const std::optional<L1Sensor::SerialCommand>& sent_command)
+{
+  constexpr double kRadToDeg = 180.0 / std::numbers::pi;
+  std::optional<double> gimbal_yaw;
+  std::optional<double> gimbal_pitch;
+  if (q_world_barrel) {
+    const Eigen::Vector3d ypr =
+      L6Telemetry::eulers(q_world_barrel->toRotationMatrix(), 2, 1, 0);
+    gimbal_yaw = L6Telemetry::limit_rad(ypr[0]);
+    gimbal_pitch = -ypr[1];
+    data["gimbal"]["yaw"] = *gimbal_yaw * kRadToDeg;
+    data["gimbal"]["pitch"] = *gimbal_pitch * kRadToDeg;
+  }
+  if (sent_command) {
+    const double cmd_yaw = L6Telemetry::limit_rad(sent_command->yaw);
+    const double cmd_pitch = -sent_command->pitch;
+    data["cmd"]["yaw"] = cmd_yaw * kRadToDeg;
+    data["cmd"]["pitch"] = cmd_pitch * kRadToDeg;
+    data["cmd"]["shoot"] = sent_command->shoot ? 1 : 0;
+    if (gimbal_yaw && gimbal_pitch) {
+      data["cmd"]["yaw_err"] =
+        L6Telemetry::limit_rad(*gimbal_yaw - cmd_yaw) * kRadToDeg;
+      data["cmd"]["pitch_err"] = (*gimbal_pitch - cmd_pitch) * kRadToDeg;
+    }
+  }
+}
+
+// PlotJuggler 遥测。**分节点是硬要求**：实测云台姿态 gimbal/、下发指令 cmd/
+// 和规划姿态 aim/ 必须落在曲线树的不同分支上，便于直接叠加观测跟随拟合；
+// 同理观测 obs/ 与滤波结果 ekf/ 也不能混在一层。
 // 角度统一转成 degree、时间统一转成 ms——曲线是给人看的，不是给代码读的。
 nlohmann::json telemetryFrame(
   const std::optional<Eigen::Quaterniond>& q_world_barrel,
@@ -1080,20 +1138,18 @@ nlohmann::json telemetryFrame(
   std::chrono::steady_clock::time_point timestamp,
   int detect_count,
   std::uint64_t tracker_resets,
-  std::uint64_t plan_rejects)
+  std::uint64_t plan_rejects,
+  const std::optional<L1Sensor::SerialCommand>& sent_command,
+  std::optional<std::chrono::steady_clock::time_point> telemetry_time)
 {
   constexpr double kRadToDeg = 180.0 / std::numbers::pi;
   nlohmann::json data;
 
-  data["t"] = std::chrono::duration<double>(timestamp.time_since_epoch()).count();
+  const auto plot_time = telemetry_time.value_or(timestamp);
+  data["t"] = std::chrono::duration<double>(plot_time.time_since_epoch()).count();
 
-  // gimbal: L1 实测的云台姿态与弹速。
-  if (q_world_barrel) {
-    const Eigen::Vector3d ypr =
-      L6Telemetry::eulers(q_world_barrel->toRotationMatrix(), 2, 1, 0);
-    data["gimbal"]["yaw"] = ypr[0] * kRadToDeg;
-    data["gimbal"]["pitch"] = ypr[1] * kRadToDeg;
-  }
+  // gimbal/ 与 cmd/: 实时实测云台姿态与实际下发给下位机的控制指令。
+  writeGimbalAndCommandTelemetry(data, q_world_barrel, sent_command);
   data["gimbal"]["bullet_speed"] = state.bullet_speed;
   data["gimbal"]["bullet_speed_filtered"] = plan.bullet_speed;
   data["gimbal"]["heat"] = state.heat;
@@ -1132,7 +1188,7 @@ nlohmann::json telemetryFrame(
     data["obs"]["reproj_err"] = leftmost->reprojection_error;
   }
 
-  // ekf: 目标提交的十三维误差状态整车模型。
+  // ekf: 目标提交的十五维误差状态整车模型。
   if (target) {
     const Eigen::VectorXd x = target->ekf_x();
     data["ekf"]["x"] = x[0];
@@ -1146,6 +1202,11 @@ nlohmann::json telemetryFrame(
     data["ekf"]["r"] = x[8];
     data["ekf"]["r2_or_dz1"] = x[9];
     data["ekf"]["height_or_dz2"] = x[10];
+    if (target->armor_num() == 4) {
+      data["ekf"]["height_1"] = x[L3Estimation::VehicleModel::idx::HEIGHT];
+      data["ekf"]["height_2"] = x[L3Estimation::VehicleModel::idx::HEIGHT2];
+      data["ekf"]["height_3"] = x[L3Estimation::VehicleModel::idx::HEIGHT3];
+    }
     data["ekf"]["rot_y"] = target->rawState()[11] * kRadToDeg;
     data["ekf"]["rot_x"] = target->rawState()[12] * kRadToDeg;
     data["ekf"]["last_id"] = target->last_id;

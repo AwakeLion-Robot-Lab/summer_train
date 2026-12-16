@@ -1168,7 +1168,7 @@ int main(int argc, char** argv)
                        armor.ypr_in_world[0] * kRadToDeg),
             {10, 92}, {0, 255, 0});
         }
-        // 内部状态前十一维：[xc, vx, yc, vy, z, vz, yaw, v_yaw, r1, r2-r1, z2-z1]。
+        // 从整车状态读取位置、速度、姿态、角速度及线性半径。
         if (full_view && target) {
           const Eigen::VectorXd tx = target->ekf_x();
           drawOutlinedText(

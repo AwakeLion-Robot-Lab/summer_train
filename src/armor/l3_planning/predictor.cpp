@@ -44,6 +44,8 @@ constexpr double kPi = 3.14159265358979323846;
          && std::isfinite(target.radius)
          && std::isfinite(target.radius_offset)
          && std::isfinite(target.height_offset)
+         && std::isfinite(target.height_offset_2)
+         && std::isfinite(target.height_offset_3)
          && target.radius > 0.0
          && (target.armor_count != 4 || second_radius > 0.0)
          && heights_valid
@@ -78,6 +80,8 @@ constexpr double kPi = 3.14159265358979323846;
     r2 = std::exp(raw[VM::idx::LOG_R2]);
     predicted.radius_offset = r2 - r1;
     predicted.height_offset = raw[VM::idx::HEIGHT];
+    predicted.height_offset_2 = raw[VM::idx::HEIGHT2];
+    predicted.height_offset_3 = raw[VM::idx::HEIGHT3];
   } else {
     predicted.radius_offset = 0.0;
     predicted.height_offset = 0.0;
@@ -96,6 +100,8 @@ constexpr double kPi = 3.14159265358979323846;
     jacobian(L3Estimation::RADIUS_OFFSET, 8) = -r1;
     jacobian(L3Estimation::RADIUS_OFFSET, 9) = r2;
     jacobian(L3Estimation::HEIGHT_OFFSET, 10) = 1.0;
+    jacobian(L3Estimation::HEIGHT_OFFSET_2, VM::idx::HEIGHT2) = 1.0;
+    jacobian(L3Estimation::HEIGHT_OFFSET_3, VM::idx::HEIGHT3) = 1.0;
   }
   predicted.covariance =
     jacobian * filter.covariance() * jacobian.transpose();
@@ -124,7 +130,7 @@ L3Estimation::TargetState Predictor::predict(const L3Estimation::TargetState& ta
   predicted.center += target.velocity * dt;
   predicted.yaw = normalizeAngle(target.yaw + target.yaw_rate * dt);
 
-  // 11维状态转移矩阵只耦合位置-速度和 yaw-yaw_rate。
+  // 数值状态转移矩阵只耦合位置与速度、yaw 与 yaw_rate。
   L3Estimation::StateCovariance transition =
     L3Estimation::StateCovariance::Identity();
   transition(L3Estimation::XC, L3Estimation::VX) = dt;
@@ -201,7 +207,7 @@ PredictionResult Predictor::predict(const PredictionRequest& request) const
   }
 
   for (int armor_id = begin_id; armor_id < end_id; ++armor_id) {
-    // 四装甲模型中 0/2 与 1/3 分别使用两组半径和高度。
+    // 四装甲模型中 0/2 与 1/3 使用两组半径，各块板有独立高度。
     const bool second_group = armor_count == 4 && armor_id % 2 != 0;
     const double radius =
       result.predicted_vehicle.radius
@@ -235,10 +241,7 @@ PredictionResult Predictor::predict(const PredictionRequest& request) const
     }
 
     // L3 的 yaw 指向“装甲板到车辆中心”，因此装甲板位置为 center-r*n。
-    const double height_offset = armor_count == 3
-      ? result.predicted_vehicle.three_armor_height_offsets[
-          static_cast<std::size_t>(armor_id)]
-      : (second_group ? result.predicted_vehicle.height_offset : 0.0);
+    const double height_offset = result.predicted_vehicle.armorHeightOffset(armor_id);
     armor.position_world = {
       result.predicted_vehicle.center.x() - radius * std::cos(armor_yaw),
       result.predicted_vehicle.center.y() - radius * std::sin(armor_yaw),

@@ -15,7 +15,7 @@
 #include <numbers>
 #include <array>
 
-// 整车模型，四部分：十三维状态的布局、由状态算出每块装甲板位姿的结构先验、
+// 整车模型，四部分：十五维状态的布局、由状态算出每块装甲板位姿的结构先验、
 // 流形上的 ⊞/⊟，以及恒速度运动模型和过程噪声。
 //
 // 姿态用完整的 SO(3) 旋转向量而不是单个 yaw 标量，由此带来两件事：状态不住
@@ -41,19 +41,21 @@ enum {
   P2,          // 同上
   ROT_Y,       // 整车姿态旋转向量的 y 分量
   ROT_X,       // 整车姿态旋转向量的 x 分量
+  HEIGHT2,     // 四板车 2 号板相对 0 号板的高度
+  HEIGHT3,     // 四板车 3 号板相对 0 号板的高度
   kStateSize
 };
 
 // P1 / P2 是复用槽位：同一个 double 在四板车和前哨上含义完全不同。碰这两个
 // 槽位的代码都要先按 ArmorName 分支，否则是静默算错。
 constexpr int LOG_R2 = P1;       // 四板车：第二组半径的对数
-constexpr int HEIGHT = P2;       // 四板车：奇偶板的高度差
+constexpr int HEIGHT = P2;       // 四板车：1 号板相对 0 号板的高度
 constexpr int OUTPOST_DZ1 = P1;  // 前哨站：1 号板相对 0 号板的高度
 constexpr int OUTPOST_DZ2 = P2;  // 前哨站：2 号板相对 0 号板的高度
 }  // namespace idx
 
 constexpr int kStateSize = idx::kStateSize;
-static_assert(kStateSize == 13, "L4 与遥测按十三维读状态");
+static_assert(kStateSize == 15, "整车状态包含三个独立高度差");
 
 // 旋转三维的下标，按 (x, y, z) 顺序排好，供 ⊞/⊟ 遍历。
 constexpr int kRotationIndex[3] = {idx::ROT_X, idx::ROT_Y, idx::ROT_Z};
@@ -124,6 +126,18 @@ constexpr bool yawOnlyTarget(ArmorName name) noexcept
          name == ArmorName::BaseLarge;
 }
 
+// 0 号板定义高度基准；基地没有绕轴排列的高度参数。
+constexpr int armorHeightIndex(int id, int armor_num, ArmorName name) noexcept
+{
+  if (id <= 0 || id >= armor_num || isBase(name)) return -1;
+  if (name == ArmorName::Outpost)
+    return id == 1 ? idx::OUTPOST_DZ1 : idx::OUTPOST_DZ2;
+  if (armor_num == 4) {
+    constexpr std::array<int,3> indices{idx::HEIGHT,idx::HEIGHT2,idx::HEIGHT3};
+    return indices[id-1];
+  }
+  return -1;
+}
 
 // 由状态里的旋转向量取指数映射得到整车姿态；只绕竖直轴的目标把 x、y 分量
 // 按 0 处理。
@@ -148,12 +162,12 @@ Eigen::Transform<T, 3, Eigen::Isometry> vehiclePose(const T * x, ArmorName name)
 }
 
 // 第 id 块装甲板在世界系的位姿：方位角按 θ = 2πi/N 定死，板心在车体系取
-// -r·(cosθ, sinθ)，高度按目标类型取 0、前哨的两个偏移或四板车的奇偶差，
+// -r·(cosθ, sinθ)，高度按物理编号取相对 0 号板的偏移，
 // 姿态取 Rz(θ)·Ry(后仰角)，最后左乘整车位姿。
 //
 // 这是整车估计的核心：方位角是常量、半径和高度差是状态量，于是"装甲板跳变"
 // 变成确定的刚体几何关系——看到的是哪块板、甚至只有一条灯条，都只是同一个
-// 十三维状态在不同 i 上的投影。
+// 十五维状态在不同 i 上的投影。
 //
 // 板心位置取负而姿态绕 z 转正，两者反向，所以板的 x 轴指向车心，可见面是
 // 它的 -x 侧；判可见性要用 -axis_x，搞反会把背面的板当成正对的。
@@ -168,15 +182,8 @@ Eigen::Transform<T, 3, Eigen::Isometry> armorPose(
   const T offset_y = -ceres::sin(yaw) * radius;
 
   T offset_z = T(0.0);
-  if (name == ArmorName::Outpost) {
-    if (id == 1) {
-      offset_z = x[idx::OUTPOST_DZ1];
-    } else if (id == 2) {
-      offset_z = x[idx::OUTPOST_DZ2];
-    }
-  } else if ((armor_num == 4) && ((id & 1) != 0)) {
-    offset_z = x[idx::HEIGHT];
-  }
+  const int height_index = armorHeightIndex(id,armor_num,name);
+  if (height_index >= 0) offset_z = x[height_index];
 
   Eigen::Transform<T, 3, Eigen::Isometry> armor_in_vehicle =
     Eigen::Transform<T, 3, Eigen::Isometry>::Identity();
@@ -396,9 +403,8 @@ struct Motion
     } else {
       x[idx::LOG_R2] = ceres::fmax(
         T(std::log(kMinArmorRadius)), ceres::fmin(T(std::log(kMaxArmorRadius)), x[idx::LOG_R2]));
-      if (ceres::abs(x[idx::HEIGHT]) > T(kMaxHeightOffset)) {
-        x[idx::HEIGHT] = T(0.0);
-      }
+      for (const int index : std::array<int,3>{idx::HEIGHT,idx::HEIGHT2,idx::HEIGHT3})
+        if (ceres::abs(x[index]) > T(kMaxHeightOffset)) x[index] = T(0.0);
     }
 
     if (ceres::abs(x[idx::VYAW]) > T(kMaxYawRate)) {
@@ -504,6 +510,10 @@ inline Eigen::Matrix<double, kStateSize, kStateSize> processNoise(
     const double r2 = std::exp(x[idx::LOG_R2]);
     q(idx::LOG_R2, idx::LOG_R2) = config.radius / (r2 * r2);
     q(idx::HEIGHT, idx::HEIGHT) = config.height;
+    if (!isBase(name)) {
+      q(idx::HEIGHT2, idx::HEIGHT2) = config.height;
+      q(idx::HEIGHT3, idx::HEIGHT3) = config.height;
+    }
   }
 
   return q;

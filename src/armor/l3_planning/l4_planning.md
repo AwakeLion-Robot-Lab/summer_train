@@ -19,9 +19,13 @@ int armor_count=4；装甲板数量
 
  double radius_offset;  两组装甲板半径差
 
- double height_offset;  两组装甲板高度差
+ double height_offset;  1 号板相对 0 号板的高度
 
- Eigen::MatrixXd covariance;  11 × 11
+ double height_offset_2;  2 号板相对 0 号板的高度
+
+ double height_offset_3;  3 号板相对 0 号板的高度
+
+ Eigen::MatrixXd covariance;  13 × 13
 （
    对角线：每个状态量的方差，即不确定程度
 
