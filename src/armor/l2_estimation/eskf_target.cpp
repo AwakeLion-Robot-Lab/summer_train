@@ -216,8 +216,34 @@ int EskfTarget::update(
   last_innovation_.isolated_lights = static_cast<int>(matched_lights.size());
   double depth_scale = 1.0;
 
+  // 收敛后对大斜角入/出场板按水平法向余弦连续放大像素方差：
+  // 双板同框时主视角板已提供强约束，对 >38° 副板充分降权以抑制 10 px 端点抖动拉扯；
+  // 仅单板可见时放宽至 >45° 才温和降权，避免高速平移目标跟踪变慢。
+  const bool multi_armor = matched.size() >= 2;
+  const auto obliqueVarianceScale = [&](int armor_id) -> double {
+    if (!converged_) {
+      return 1.0;
+    }
+    const auto pose = VM::armorPose<double>(x_.data(), armor_id, armor_num(), name);
+    const Eigen::Vector2d outward_xy = -pose.linear().col(0).head<2>();
+    const Eigen::Vector2d to_cam_xy =
+      (ctx.camera_in_world.translation() - pose.translation()).head<2>();
+    const double n_norm = outward_xy.norm();
+    const double v_norm = to_cam_xy.norm();
+    if (!std::isfinite(n_norm) || !std::isfinite(v_norm) || n_norm < 1e-6 || v_norm < 1e-6) {
+      return 1.0;
+    }
+    const double cos_yaw = (outward_xy / n_norm).dot(to_cam_xy / v_norm);
+    const double cos_ref = multi_armor ? 0.788010753606722 : 0.7071067811865475;  // cos(38 deg) / cos(45 deg)
+    if (cos_yaw >= cos_ref) {
+      return 1.0;
+    }
+    const double ratio = cos_ref / std::max(cos_yaw, 0.25);
+    return std::min(ratio * ratio, multi_armor ? 10.0 : 4.0);
+  };
+
   const auto addLight = [&](const cv::Point2f & top, const cv::Point2f & bottom, int id,
-                            bool is_left, bool isolated) {
+                            bool is_left, bool isolated, double oblique_scale) {
     auto obs = lightObs(ctx, top, bottom, id, is_left, isolated);
     Eigen::VectorXd residual;
     Eigen::MatrixXd covariance;
@@ -226,11 +252,13 @@ int EskfTarget::update(
     for (int endpoint = 0; endpoint < 2; ++endpoint) {
       const auto nis = chi2(residual.segment(endpoint * 2, 2),
                             covariance.block(endpoint * 2, endpoint * 2, 2, 2));
-      double scale = 1.0;
+      double robust_scale = 1.0;
       if (config_.robust_corners && converged_ && nis && std::isfinite(*nis)) {
-        scale = std::clamp(*nis / config_.corner_nis_gate,
-                           1.0, config_.corner_max_variance_scale);
+        robust_scale = std::clamp(*nis / config_.corner_nis_gate,
+                                  1.0, config_.corner_max_variance_scale);
       }
+      const double scale = std::min(oblique_scale * robust_scale,
+                                    config_.corner_max_variance_scale);
       diagonal.segment(endpoint * 2, 2).setConstant(std::sqrt(scale));
       if (!isolated) depth_scale = std::max(depth_scale, scale);
       last_innovation_.corners.push_back({id, is_left, isolated, endpoint,
@@ -247,15 +275,16 @@ int EskfTarget::update(
     // 见过 0 号以外的板就粘滞置位，此后整车 yaw 和第二组半径才真正可观测。
     jumped = jumped || (id != 0);
     last_id = id;
+    const double oblique_scale = obliqueVarianceScale(id);
 
     // 把一块完整板拆成左右两根灯条。角点序是左上、右上、右下、左下，所以
     // 左灯条取 [0]、[3]，右灯条取 [1]、[2]。
-    addLight(armor.points[0], armor.points[3], id, true, false);
-    addLight(armor.points[1], armor.points[2], id, false, false);
+    addLight(armor.points[0], armor.points[3], id, true, false, oblique_scale);
+    addLight(armor.points[1], armor.points[2], id, false, false, oblique_scale);
   }
 
   for (const auto & [id, is_left, light] : matched_lights) {
-    addLight(light.top, light.bottom, id, is_left, true);
+    addLight(light.top, light.bottom, id, is_left, true, 1.0);
   }
 
   // 只有一块完整板时，纯重投影观测在斜视方向容易退化，这里补一维 IPPE 给的

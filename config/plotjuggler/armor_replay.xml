@@ -1,0 +1,99 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<root>
+ <tabbed_widget name="Main Window" parent="main_window">
+  <Tab tab_name="Yaw MPC" containers="1">
+   <Container>
+    <DockSplitter orientation="-" sizes="0.34;0.33;0.33" count="3">
+     <DockArea name="Yaw Angle (deg): /target_yaw vs /cmd_yaw">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="8.0" bottom="1.0"/>
+       <limitY/>
+       <curve color="#d9468f" name="/target_yaw"/>
+       <curve color="#1f77b4" name="/cmd_yaw"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Yaw Velocity (rad/s): /cmd_yaw_vel">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="2.0" bottom="-1.0"/>
+       <limitY/>
+       <curve color="#17becf" name="/cmd_yaw_vel"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Yaw Acceleration (rad/s^2): /cmd_yaw_acc">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="45.0" bottom="-45.0"/>
+       <limitY/>
+       <curve color="#9467bd" name="/cmd_yaw_acc"/>
+      </plot>
+     </DockArea>
+    </DockSplitter>
+   </Container>
+  </Tab>
+  <Tab tab_name="Pitch MPC" containers="1">
+   <Container>
+    <DockSplitter orientation="-" sizes="0.34;0.33;0.33" count="3">
+     <DockArea name="Pitch Angle (deg): /target_pitch vs /cmd_pitch">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="5.0" bottom="-10.0"/>
+       <limitY/>
+       <curve color="#d9468f" name="/target_pitch"/>
+       <curve color="#1f77b4" name="/cmd_pitch"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Pitch Velocity (rad/s): /cmd_pitch_vel">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="1.0" bottom="-1.0"/>
+       <limitY/>
+       <curve color="#17becf" name="/cmd_pitch_vel"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Pitch Acceleration (rad/s^2): /cmd_pitch_acc">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="30.0" bottom="-30.0"/>
+       <limitY/>
+       <curve color="#9467bd" name="/cmd_pitch_acc"/>
+      </plot>
+     </DockArea>
+    </DockSplitter>
+   </Container>
+  </Tab>
+  <Tab tab_name="EKF &amp; Switch" containers="1">
+   <Container>
+    <DockSplitter orientation="-" sizes="0.34;0.33;0.33" count="3">
+     <DockArea name="Plan / Switch State">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="4.0" bottom="-1.0"/>
+       <limitY/>
+       <curve color="#1f77b4" name="/plan_armor_id"/>
+       <curve color="#2ca02c" name="/plan_using_mpc"/>
+       <curve color="#ff7f0e" name="/matched_armors"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Estimated Angular Velocity w (rad/s)">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="10.0" bottom="-10.0"/>
+       <limitY/>
+       <curve color="#17becf" name="/w"/>
+      </plot>
+     </DockArea>
+     <DockArea name="EKF NIS">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="30.0" bottom="0.0"/>
+       <limitY/>
+       <curve color="#d62728" name="/nis"/>
+      </plot>
+     </DockArea>
+    </DockSplitter>
+   </Container>
+  </Tab>
+  <currentTabIndex index="0"/>
+ </tabbed_widget>
+ <use_relative_time_offset enabled="1"/>
+ <Plugins>
+  <plugin ID="UDP Server"/>
+ </Plugins>
+ <previouslyLoaded_Datafiles/>
+ <previouslyLoaded_Streamer name="UDP Server"/>
+ <customMathEquations/>
+ <snippets/>
+</root>

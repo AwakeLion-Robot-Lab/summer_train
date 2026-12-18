@@ -231,6 +231,8 @@ AimPlan Planner::plan(
     selected.aim.position_world + context.T_barrel_world.translation();
   plan.yaw = selected.ballistic.yaw;
   plan.pitch = selected.ballistic.pitch;
+  plan.target_yaw = selected.ballistic.yaw;
+  plan.target_pitch = selected.ballistic.pitch;
   plan.yaw_rate = feedforward_yaw_rate;
   plan.pitch_rate = feedforward_pitch_rate;
   plan.fly_time = selected.ballistic.fly_time;

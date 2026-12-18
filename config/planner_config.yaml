@@ -158,8 +158,8 @@ mpc:
   # 板内位置与云台角度联合优化的迭代上限，仅用于 in_plate_aim.mode: mpc。
   region_max_iterations: 300
 
-  # ADMM 罚参数 rho；README 指定为 1.0，必须大于 0。
-  admm_rho: 1.0 
+  # ADMM 罚参数 rho；实测 Q=9e6 时 rho=10 收敛速度与精度远优于 1.0，避免前 30 轮反复倍增重算 Riccati。
+  admm_rho: 10.0
 
   # ADMM 原始残差收敛阈值，必须大于 0；越小要求越严格。
   primal_tolerance: 0.001
@@ -182,10 +182,9 @@ mpc:
     velocity_weight: 0.0
     # R_yaw[0]：yaw 加速度使用代价；README 值为 1，必须大于 0。
     acceleration_weight: 1.0
-    # yaw 最小允许角加速度；由 README 的绝对上限 50 取负值，单位 rad/s^2。
-    min_acceleration_rad_s2: -30.0
-    # yaw 最大允许角加速度；README 值为 50 rad/s^2。
-    max_acceleration_rad_s2: 30.0
+    # yaw 最小/最大允许角加速度（rad/s^2）；对齐常见步兵云台能力（35~50 rad/s^2），按实车标定微调。
+    min_acceleration_rad_s2: -40.0
+    max_acceleration_rad_s2: 40.0
 
   pitch:
     # Q_pitch[0]：pitch 角度跟踪误差权重；README 值为 9e6。

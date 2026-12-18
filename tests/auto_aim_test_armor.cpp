@@ -786,6 +786,12 @@ int main(int argc, char** argv)
       plotter.emplace(debug.plot_host, static_cast<std::uint16_t>(debug.plot_port));
     }
     tools::plotjuggler::GimbalCommandAligner gimbal_cmd_aligner;
+    struct PendingMpcTelemetry {
+      double t_seconds{0.0};
+      double cmd_yaw_deg{0.0};
+      std::vector<L4Planning::AimSample> samples;
+    };
+    std::optional<PendingMpcTelemetry> pending_mpc_telemetry;
 
     // 跳过 start-index 之前的帧，视频和文本必须同步前进。
     video.set(cv::CAP_PROP_POS_FRAMES, start_index);
@@ -1219,6 +1225,49 @@ int main(int argc, char** argv)
         }
       }
       if (plotter) {
+        if (pending_mpc_telemetry && pose.seconds > pending_mpc_telemetry->t_seconds &&
+            !pending_mpc_telemetry->samples.empty()) {
+          // 在相邻视频帧之间补发上一帧 MPC 轨迹的 100 Hz 控制点（如 50 fps 下的 t+0.01），
+          // 保留 >=4 ms 间隔余量，避免帧间隔略大于 20 ms 时在下一帧前重复落点。
+          constexpr double kMinGapBeforeNextFrame = 0.004;
+          constexpr double kMaxBridgeSpan = 0.105;
+          const auto& prev = *pending_mpc_telemetry;
+          const auto first_execute_time = prev.samples.front().execute_time;
+          double running_yaw_deg = prev.cmd_yaw_deg;
+          double prev_yaw_rad = prev.samples.front().yaw;
+          for (std::size_t k = 1; k < prev.samples.size(); ++k) {
+            const auto& sample = prev.samples[k];
+            const double dt_s = std::chrono::duration<double>(
+              sample.execute_time - first_execute_time).count();
+            if (dt_s <= 0.0) {
+              continue;
+            }
+            if (dt_s > kMaxBridgeSpan) {
+              break;
+            }
+            const double sample_t = prev.t_seconds + dt_s;
+            if (sample_t >= pose.seconds - kMinGapBeforeNextFrame) {
+              break;
+            }
+            running_yaw_deg +=
+              L6Telemetry::limit_rad(sample.yaw - prev_yaw_rad) * kRadToDeg;
+            prev_yaw_rad = sample.yaw;
+            const double sample_pitch_deg = sample.pitch * kRadToDeg;
+            nlohmann::json sub;
+            sub["t"] = sample_t;
+            sub["cmd_yaw"] = running_yaw_deg;
+            sub["cmd_pitch"] = sample_pitch_deg;
+            sub["cmd"]["yaw"] = running_yaw_deg;
+            sub["cmd"]["pitch"] = sample_pitch_deg;
+            sub["cmd_yaw_vel"] = sample.yaw_rate;
+            sub["cmd_yaw_acc"] = sample.yaw_acceleration;
+            sub["cmd_pitch_vel"] = sample.pitch_rate;
+            sub["cmd_pitch_acc"] = sample.pitch_acceleration;
+            (void)plotter->send(sub);
+          }
+        }
+        pending_mpc_telemetry.reset();
+
         nlohmann::json data;
         data["t"] = pose.seconds;
         data["frame"] = frame_index;
@@ -1308,6 +1357,7 @@ int main(int argc, char** argv)
         // L4 -> L5：这才是真正决定下位机动作的一组量。
         // cmd_yaw 是 world 系绝对方位角，和 gimbal_yaw 同一个基准，可以直接相减。
         data["plan_valid"] = plan.valid ? 1 : 0;
+        data["plan_using_mpc"] = plan.using_MPC ? 1 : 0;
         data["plan_tracked_phase"] = static_cast<int>(plan.tracked_phase);
         data["plan_armor_id"] = plan_armor_id;
         data["plan_aim_on_armor"] = planned_armor_pose &&
@@ -1317,8 +1367,26 @@ int main(int argc, char** argv)
         data["fire_armor_id"] = plan_armor_id;
         data["fire_admissible"] = plan.fire_permitted ? 1 : 0;
         if (plan.valid) {
-          data["cmd_yaw"] = gimbal_cmd_sample.cmd_yaw_deg.value_or(command_yaw * kRadToDeg);
+          const double cmd_yaw_deg =
+            gimbal_cmd_sample.cmd_yaw_deg.value_or(command_yaw * kRadToDeg);
+          const double target_yaw_deg =
+            cmd_yaw_deg + L6Telemetry::limit_rad(plan.target_yaw - command_yaw) * kRadToDeg;
+          const double cmd_yaw_vel = plan.using_MPC && !plan.samples.empty()
+            ? plan.samples.front().yaw_rate : plan.yaw_rate;
+          const double cmd_yaw_acc = plan.using_MPC && !plan.samples.empty()
+            ? plan.samples.front().yaw_acceleration : plan.yaw_acceleration;
+          const double cmd_pitch_vel = plan.using_MPC && !plan.samples.empty()
+            ? plan.samples.front().pitch_rate : plan.pitch_rate;
+          const double cmd_pitch_acc = plan.using_MPC && !plan.samples.empty()
+            ? plan.samples.front().pitch_acceleration : plan.pitch_acceleration;
+          data["cmd_yaw"] = cmd_yaw_deg;
           data["cmd_pitch"] = gimbal_cmd_sample.cmd_pitch_deg.value_or(command_pitch * kRadToDeg);
+          data["target_yaw"] = target_yaw_deg;
+          data["target_pitch"] = plan.target_pitch * kRadToDeg;
+          data["cmd_yaw_vel"] = cmd_yaw_vel;
+          data["cmd_yaw_acc"] = cmd_yaw_acc;
+          data["cmd_pitch_vel"] = cmd_pitch_vel;
+          data["cmd_pitch_acc"] = cmd_pitch_acc;
           // 云台要闭合的跟随误差。单看 cmd_yaw 是条平滑斜坡，抖动只在差值里看得见。
           data["cmd_yaw_error"] =
             L6Telemetry::limit_rad(command_yaw - gimbal_ypr[0]) * kRadToDeg;
@@ -1365,6 +1433,12 @@ int main(int argc, char** argv)
           }
         }
         (void)plotter->send(data);
+        if (plan.valid && plan.using_MPC && plan.samples.size() >= 2) {
+          pending_mpc_telemetry = PendingMpcTelemetry{
+            pose.seconds,
+            gimbal_cmd_sample.cmd_yaw_deg.value_or(command_yaw * kRadToDeg),
+            plan.samples};
+        }
       }
 
       if (!debug.overlay) {

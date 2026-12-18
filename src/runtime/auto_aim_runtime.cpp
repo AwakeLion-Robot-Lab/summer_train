@@ -1345,6 +1345,17 @@ nlohmann::json telemetryFrame(
     }
     data["aim"]["yaw"] = aim_yaw_deg;
     data["aim"]["pitch"] = command_pitch * kRadToDeg;
+    data["aim"]["target_yaw"] =
+      aim_yaw_deg + L6Telemetry::limit_rad(plan.target_yaw - command_yaw) * kRadToDeg;
+    data["aim"]["target_pitch"] = plan.target_pitch * kRadToDeg;
+    data["aim"]["yaw_vel"] = plan.using_MPC && !plan.samples.empty()
+      ? plan.samples.front().yaw_rate : plan.yaw_rate;
+    data["aim"]["yaw_acc"] = plan.using_MPC && !plan.samples.empty()
+      ? plan.samples.front().yaw_acceleration : plan.yaw_acceleration;
+    data["aim"]["pitch_vel"] = plan.using_MPC && !plan.samples.empty()
+      ? plan.samples.front().pitch_rate : plan.pitch_rate;
+    data["aim"]["pitch_acc"] = plan.using_MPC && !plan.samples.empty()
+      ? plan.samples.front().pitch_acceleration : plan.pitch_acceleration;
   }
   data["aim"]["armor_id"] = plan.armor_id;
   data["aim"]["center_aim"] = plan.center_aim_active ? 1 : 0;

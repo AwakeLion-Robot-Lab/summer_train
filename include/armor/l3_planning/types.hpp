@@ -210,6 +210,10 @@ struct PlanningDiagnostics {
 struct AimPlan : AimReference {
   TimePoint generated_at{};
 
+  // MPC 整形前的单点弹道参考角（rad），用于 PlotJuggler 与整形后轨迹同图对照。
+  double target_yaw{0.0};
+  double target_pitch{0.0};
+
   // using_MPC=true 时非空，并按 execute_time 排列；首项是当前控制点。
   std::vector<AimSample> samples;
 

@@ -1,0 +1,75 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<root>
+ <tabbed_widget name="Main Window" parent="main_window">
+  <Tab tab_name="Yaw MPC (Live)" containers="1">
+   <Container>
+    <DockSplitter orientation="-" sizes="0.34;0.33;0.33" count="3">
+     <DockArea name="Yaw Angle (deg): /aim/target_yaw, /aim/yaw, /gimbal/yaw">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="10.0" bottom="-10.0"/>
+       <limitY/>
+       <curve color="#d9468f" name="/aim/target_yaw"/>
+       <curve color="#1f77b4" name="/aim/yaw"/>
+       <curve color="#2ca02c" name="/gimbal/yaw"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Yaw Velocity (rad/s): /aim/yaw_vel">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="2.0" bottom="-1.0"/>
+       <limitY/>
+       <curve color="#17becf" name="/aim/yaw_vel"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Yaw Acceleration (rad/s^2): /aim/yaw_acc">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="45.0" bottom="-45.0"/>
+       <limitY/>
+       <curve color="#9467bd" name="/aim/yaw_acc"/>
+      </plot>
+     </DockArea>
+    </DockSplitter>
+   </Container>
+  </Tab>
+  <Tab tab_name="Pitch &amp; Tracking" containers="1">
+   <Container>
+    <DockSplitter orientation="-" sizes="0.34;0.33;0.33" count="3">
+     <DockArea name="Pitch Angle (deg): /aim/target_pitch, /aim/pitch, /gimbal/pitch">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="10.0" bottom="-10.0"/>
+       <limitY/>
+       <curve color="#d9468f" name="/aim/target_pitch"/>
+       <curve color="#1f77b4" name="/aim/pitch"/>
+       <curve color="#2ca02c" name="/gimbal/pitch"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Aim Error (deg): /fire/yaw_err, /fire/pitch_err">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="5.0" bottom="-5.0"/>
+       <limitY/>
+       <curve color="#ff7f0e" name="/fire/yaw_err"/>
+       <curve color="#d62728" name="/fire/pitch_err"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Delay Chain (ms)">
+      <plot flip_y="false" flip_x="false" style="Lines" mode="TimeSeries">
+       <range right="5.0" left="0.0" top="200.0" bottom="0.0"/>
+       <limitY/>
+       <curve color="#1f77b4" name="/delay/image_to_plan"/>
+       <curve color="#ff7f0e" name="/delay/before_fire"/>
+       <curve color="#2ca02c" name="/delay/fire_to_hit"/>
+      </plot>
+     </DockArea>
+    </DockSplitter>
+   </Container>
+  </Tab>
+  <currentTabIndex index="0"/>
+ </tabbed_widget>
+ <use_relative_time_offset enabled="1"/>
+ <Plugins>
+  <plugin ID="UDP Server"/>
+ </Plugins>
+ <previouslyLoaded_Datafiles/>
+ <previouslyLoaded_Streamer name="UDP Server"/>
+ <customMathEquations/>
+ <snippets/>
+</root>

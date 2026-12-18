@@ -270,7 +270,13 @@ TinyMpcReference buildTinyMpcReference(
       }
     }
   }
-  const auto selectPeriodicArmorAt = [&](TimePoint sample_fire_time) -> std::optional<int> {
+  struct PeriodicSlotSelection {
+    int armor_id{-1};
+    int blend_armor_id{-1};
+    double blend_weight{0.0};
+  };
+  const auto selectPeriodicArmorAt = [&](TimePoint sample_fire_time)
+      -> std::optional<PeriodicSlotSelection> {
     if (target.armor_count != 3 && target.armor_count != 4) {
       return std::nullopt;
     }
@@ -310,7 +316,10 @@ TinyMpcReference buildTinyMpcReference(
     }
     const double rot_dir = relative_yaw_rate > 0.0 ? 1.0 : -1.0;
     const double center_yaw = std::atan2(center.y(), center.x());
+    std::array<double, 4> phases{};
+    std::array<bool, 4> valid_phase{};
     int best_id = -1;
+    bool in_slot = false;
     double best_dist = std::numeric_limits<double>::infinity();
     for (int armor_id = 0; armor_id < target.armor_count; ++armor_id) {
       double armor_yaw = 0.0;
@@ -325,17 +334,64 @@ TinyMpcReference buildTinyMpcReference(
       }
       if (!std::isfinite(armor_yaw)) continue;
       const double phase = normalizeAngle(rot_dir * normalizeAngle(armor_yaw - center_yaw));
+      phases[static_cast<std::size_t>(armor_id)] = phase;
+      valid_phase[static_cast<std::size_t>(armor_id)] = true;
       const double offset = normalizeAngle(phase - periodic_mid);
-      if (offset > -periodic_half_span && offset <= periodic_half_span) {
-        return armor_id;
-      }
-      const double dist = std::abs(offset);
-      if (dist < best_dist) {
-        best_dist = dist;
+      if (!in_slot && offset > -periodic_half_span && offset <= periodic_half_span) {
         best_id = armor_id;
+        in_slot = true;
+      } else if (!in_slot) {
+        const double dist = std::abs(offset);
+        if (dist < best_dist) {
+          best_dist = dist;
+          best_id = armor_id;
+        }
       }
     }
-    return best_id >= 0 ? std::optional<int>{best_id} : std::nullopt;
+    if (best_id < 0) {
+      return std::nullopt;
+    }
+    PeriodicSlotSelection selection;
+    selection.armor_id = best_id;
+    // 对跨越换板相位的那个 10 ms 采样格做亚步抗混叠平均：
+    // 消除预测换板时刻 t_switch 仅抖动 0.2 ms 跨过 10 ms 格线时整条参考阶跃跳格导致的 ~0.8° 命令断崖。
+    if (!reference.optimize_in_plate && in_slot) {
+      const double dphi_step = std::abs(relative_yaw_rate) * kTinyMpcStepSeconds;
+      if (dphi_step > 1e-6 && dphi_step < 0.5 * armor_spacing) {
+        const double best_offset = normalizeAngle(
+          phases[static_cast<std::size_t>(best_id)] - periodic_mid);
+        const double dist_to_leave = periodic_half_span - best_offset;
+        const double dist_from_enter = best_offset + periodic_half_span;
+        const auto findPartnerNear = [&](double target_phase) -> int {
+          int partner = -1;
+          double min_err = 0.5 * armor_spacing;
+          for (int other = 0; other < target.armor_count; ++other) {
+            if (other == best_id || !valid_phase[static_cast<std::size_t>(other)]) continue;
+            const double err = std::abs(
+              normalizeAngle(phases[static_cast<std::size_t>(other)] - target_phase));
+            if (err < min_err) {
+              min_err = err;
+              partner = other;
+            }
+          }
+          return partner;
+        };
+        if (dist_to_leave >= 0.0 && dist_to_leave < 0.5 * dphi_step) {
+          const int partner = findPartnerNear(normalizeAngle(periodic_switch_high - armor_spacing));
+          if (partner >= 0) {
+            selection.blend_armor_id = partner;
+            selection.blend_weight = std::clamp(0.5 - dist_to_leave / dphi_step, 0.0, 0.5);
+          }
+        } else if (dist_from_enter >= 0.0 && dist_from_enter < 0.5 * dphi_step) {
+          const int partner = findPartnerNear(normalizeAngle(periodic_switch_high));
+          if (partner >= 0) {
+            selection.blend_armor_id = partner;
+            selection.blend_weight = std::clamp(0.5 - dist_from_enter / dphi_step, 0.0, 0.5);
+          }
+        }
+      }
+    }
+    return selection;
   };
 
   std::array<double, kTinyMpcHorizon> raw_yaw{};
@@ -387,11 +443,11 @@ TinyMpcReference buildTinyMpcReference(
     }
 
     const bool use_periodic_slot = !reference.optimize_in_plate || switch_step_sign != 0;
-    std::optional<int> periodic_armor_id;
+    std::optional<PeriodicSlotSelection> periodic_slot;
     if (use_periodic_slot) {
-      periodic_armor_id = selectPeriodicArmorAt(sample_fire_time);
+      periodic_slot = selectPeriodicArmorAt(sample_fire_time);
     }
-    const int query_armor_id = periodic_armor_id.value_or(reference_armor_id);
+    const int query_armor_id = periodic_slot ? periodic_slot->armor_id : reference_armor_id;
     auto candidates = generateArmorCandidates(
       sample_target, sample_robot, context, sample_fire_time,
       query_state, query_armor_id, std::nullopt,
@@ -399,7 +455,7 @@ TinyMpcReference buildTinyMpcReference(
         ? &*previous_candidate : nullptr);
     if (!candidates || candidates->empty()) return false;
     ArmorCandidate selected = candidates->front();
-    if (periodic_armor_id.has_value()) {
+    if (periodic_slot.has_value()) {
       reference_armor_id = selected.armor.armor_id;
     } else if (switch_step_sign != 0) {
       const bool rotating = selected.aim.direction != 0;
@@ -456,8 +512,25 @@ TinyMpcReference buildTinyMpcReference(
       rollout_state.position_world = selected.aim.position_world;
       rollout_state.direction = selected.aim.direction;
     }
-    raw_yaw[index] = ballistic.yaw;
-    reference.pitch.angle[index] = ballistic.pitch;
+    double step_yaw = ballistic.yaw;
+    double step_pitch = ballistic.pitch;
+    if (!reference.optimize_in_plate && periodic_slot && periodic_slot->blend_armor_id >= 0
+        && periodic_slot->blend_weight > 0.0) {
+      auto partner_candidates = generateArmorCandidates(
+        sample_target, sample_robot, context, sample_fire_time,
+        query_state, periodic_slot->blend_armor_id, std::nullopt, nullptr);
+      if (partner_candidates && !partner_candidates->empty()
+          && partner_candidates->front().valid
+          && partner_candidates->front().ballistic.valid) {
+        const auto& partner_ballistic = partner_candidates->front().ballistic;
+        const double w = periodic_slot->blend_weight;
+        step_yaw = normalizeAngle(
+          ballistic.yaw + w * normalizeAngle(partner_ballistic.yaw - ballistic.yaw));
+        step_pitch = ballistic.pitch + w * (partner_ballistic.pitch - ballistic.pitch);
+      }
+    }
+    raw_yaw[index] = step_yaw;
+    reference.pitch.angle[index] = step_pitch;
     return true;
   };
 
