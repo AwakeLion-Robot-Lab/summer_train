@@ -45,15 +45,34 @@ bool validPlannerConfig(const PlannerConfig& config) noexcept
   const bool has_valid_drag =
     (std::isfinite(config.quadratic_drag_coefficient) && config.quadratic_drag_coefficient > 0.0)
     || (std::isfinite(config.linear_drag_coefficient) && config.linear_drag_coefficient > 0.0);
+  const bool center_aim_valid =
+    !config.center_aim.enable
+    || (std::isfinite(config.center_aim.enter_spin_rps)
+        && std::isfinite(config.center_aim.exit_spin_rps)
+        && config.center_aim.exit_spin_rps >= 0.0
+        && config.center_aim.enter_spin_rps >= config.center_aim.exit_spin_rps
+        && std::isfinite(config.center_aim.max_center_angle_deg)
+        && config.center_aim.max_center_angle_deg >= 0.0
+        && config.center_aim.max_center_angle_deg <= 90.0
+        && std::isfinite(config.center_aim.settle_yaw_deg)
+        && config.center_aim.settle_yaw_deg >= 0.0
+        && std::isfinite(config.center_aim.settle_pitch_deg)
+        && config.center_aim.settle_pitch_deg >= 0.0
+        && config.center_aim.lock_stable_frames > 0);
   const bool ballistic_valid =
     std::isfinite(config.gravity)
     && config.gravity > 0.0
     && std::isfinite(config.quadratic_drag_coefficient)
     && config.quadratic_drag_coefficient >= 0.0
     && config.muzzle_offset_barrel.allFinite()
+    && std::isfinite(config.bullet_diameter)
+    && config.bullet_diameter >= 0.0
+    && std::isfinite(config.bullet_radius_margin_scale)
+    && config.bullet_radius_margin_scale >= 0.0
     && (!config.enable_air_resistance || has_valid_drag);
 
   return validInPlateAimConfig(config.in_plate_aim)
+         && center_aim_valid
          && config.max_iterations > 0
          && config.fly_time_tolerance.count() > 0
          && std::isfinite(config.position_tolerance)

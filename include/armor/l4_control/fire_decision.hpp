@@ -22,6 +22,11 @@ struct FireConfig {
   double armor_width_big{0.230};
   double armor_height{0.125};
   double hit_margin_ratio{0.6};  // 将板面尺寸缩放为瞄点周围的容差，范围 (0, 1]
+  // 弹丸直径（m）及有效受击面半径扣减系数；0 表示沿用质点近似，42mm 重装设 0.042。
+  double bullet_diameter{0.0};
+  double bullet_radius_margin_scale{1.0};
+  // true 时在锁心模式下强制运行实际云台角三维弹道-运动板面求交作为正式开火门控。
+  bool use_ballistic_plate_hit_gate{false};
   // 关于当前瞄准指令的对称角度容差下限。
   double min_yaw_tolerance{0.5 * std::numbers::pi / 180.0};
   double min_pitch_tolerance{0.5 * std::numbers::pi / 180.0};

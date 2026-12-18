@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -28,6 +29,9 @@ struct SerialCommandTiming {
 
 class SerialWorker {
 public:
+  using GimbalPoseCallback = std::function<void(
+    const Eigen::Quaterniond&, std::chrono::steady_clock::time_point)>;
+
   explicit SerialWorker(SerialConfig config);
   ~SerialWorker();
 
@@ -93,6 +97,12 @@ public:
   bool waitPoseUntil(std::chrono::steady_clock::time_point timestamp,
                      std::chrono::steady_clock::time_point deadline) const;
 
+  // 注册云台真实姿态到达回调（在接收线程持锁外触发，用于立即更新 MPC 未来姿态预测）。
+  void setGimbalPoseCallback(GimbalPoseCallback callback);
+
+  // 查询历史姿态是否已覆盖 timestamp（非阻塞，为 true 时 gimbalPoseAt 可直接精确插值）。
+  bool hasPoseCovering(std::chrono::steady_clock::time_point timestamp) const;
+
   // 最新一次云台姿态，不做插值。"现在"之后不可能有采样，所以想要当前姿态时
   // 用这个而不是 gimbalPoseAt(now())——后者会无谓地走一遍越界分支并计数，
   // 把统计污染成"每帧都越界"，真正该关注的图像时刻越界反而看不出来。
@@ -154,6 +164,9 @@ private:
   mutable std::mutex sent_command_mutex_;
   std::optional<SerialCommand> latest_sent_command_;
   std::optional<SerialCommandTiming> latest_command_timing_;
+
+  mutable std::mutex pose_callback_mutex_;
+  GimbalPoseCallback gimbal_pose_callback_;
 };
 
 }  // namespace L1Sensor

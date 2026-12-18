@@ -22,6 +22,7 @@
 #include "l5_telemetry/logger.hpp"
 #include "l5_telemetry/math.hpp"
 #include "l5_telemetry/udp_json_sender.hpp"
+#include "plotjuggler_recorder/plotjuggler_telemetry.hpp"
 
 #include <Eigen/Geometry>
 
@@ -759,8 +760,10 @@ int main(int argc, char** argv)
     // L4 的整车外推：恒速度 + 恒角速度，中心和整车 yaw 一起推进。
     // 完整的 L4 -> L5 链路。回放与 runtime 现在共用同一组
     // Planner / FireDecider / Controller 语义，这里另外负责离线诊断。
-    const auto planner_tuning =
+    auto planner_tuning =
       L4Planning::loadPlannerTuning("config/planner_config.yaml");
+    L5Control::FireConfig fire_config = runtime_config.fire;
+    runtime::applyHeavyModeOverrides(runtime_config, planner_tuning, fire_config);
     L4Planning::Planner planner(planner_tuning.planner);
     L4Planning::PlannerContext planner_context;
     planner_context.config = planner_tuning.planner;
@@ -769,7 +772,6 @@ int main(int argc, char** argv)
     planner_context.facing_angle_good = planner_tuning.facing_angle_good;
     planner_context.facing_angle_bad = planner_tuning.facing_angle_bad;
     // 回放固定关闭实际开火，但仍记录 fire_feasible 的时序。
-    L5Control::FireConfig fire_config = runtime_config.fire;
     fire_config.shoot_enable = false;
     const L5Control::FireDecider fire_decider{fire_config};
     const L5Control::Controller controller;
@@ -783,6 +785,7 @@ int main(int argc, char** argv)
     if (debug.plot) {
       plotter.emplace(debug.plot_host, static_cast<std::uint16_t>(debug.plot_port));
     }
+    tools::plotjuggler::GimbalCommandAligner gimbal_cmd_aligner;
 
     // 跳过 start-index 之前的帧，视频和文本必须同步前进。
     video.set(cv::CAP_PROP_POS_FRAMES, start_index);
@@ -981,8 +984,9 @@ int main(int argc, char** argv)
       fire_input.track_state = tracker.state();
       fire_input.plan = plan;
       // 命中判据必须拿云台**实际**指向来比，这里就是录像里那份四元数。
+      // 规划层 pitch 向上为正，右手系 Ry 欧拉角向下为正，此处取反以与 Controller 保持一致。
       fire_input.actual_yaw = gimbal_ypr[0];
-      fire_input.actual_pitch = gimbal_ypr[1];
+      fire_input.actual_pitch = -gimbal_ypr[1];
       // 只作为 L4 选板连续性诊断，不再参与 L5 开火判定。
       const bool plan_armor_changed =
         plan.valid && plan_armor_id >= 0 && last_plan_armor_id >= 0 &&
@@ -1198,7 +1202,7 @@ int main(int argc, char** argv)
                 "armor=%d fire_armor=%d",
                  command_yaw * kRadToDeg, command_pitch * kRadToDeg,
                  L6Telemetry::limit_rad(command_yaw - gimbal_ypr[0]) * kRadToDeg,
-                 L6Telemetry::limit_rad(command_pitch - gimbal_ypr[1]) * kRadToDeg,
+                 L6Telemetry::limit_rad(command_pitch - (-gimbal_ypr[1])) * kRadToDeg,
                  plan_armor_id, plan_armor_id)
             : cv::format("CMD not sent (plan invalid)"),
           {10, full_view ? 182 : 92},
@@ -1219,9 +1223,11 @@ int main(int argc, char** argv)
         data["t"] = pose.seconds;
         data["frame"] = frame_index;
         data["mode"] = 1;
-        data["gimbal_yaw"] =
-          L6Telemetry::eulers(q_world_barrel.toRotationMatrix(), 2, 1, 0)[0] *
-          kRadToDeg;
+        const auto gimbal_cmd_sample = gimbal_cmd_aligner.update(
+          pose.seconds, q_world_barrel, command);
+        tools::plotjuggler::writeGimbalCommandTelemetry(data, gimbal_cmd_sample);
+        data["gimbal_yaw"] = gimbal_cmd_sample.gimbal_yaw_deg.value_or(
+          gimbal_ypr[0] * kRadToDeg);
         data["armor_num"] = armors.size();
 
         // 装甲板原始观测数据
@@ -1311,13 +1317,12 @@ int main(int argc, char** argv)
         data["fire_armor_id"] = plan_armor_id;
         data["fire_admissible"] = plan.fire_permitted ? 1 : 0;
         if (plan.valid) {
-          data["cmd_yaw"] = command_yaw * kRadToDeg;
-          data["cmd_pitch"] = command_pitch * kRadToDeg;
+          data["cmd_yaw"] = gimbal_cmd_sample.cmd_yaw_deg.value_or(command_yaw * kRadToDeg);
+          data["cmd_pitch"] = gimbal_cmd_sample.cmd_pitch_deg.value_or(command_pitch * kRadToDeg);
           // 云台要闭合的跟随误差。单看 cmd_yaw 是条平滑斜坡，抖动只在差值里看得见。
           data["cmd_yaw_error"] =
             L6Telemetry::limit_rad(command_yaw - gimbal_ypr[0]) * kRadToDeg;
-          data["cmd_pitch_error"] =
-            L6Telemetry::limit_rad(command_pitch - gimbal_ypr[1]) * kRadToDeg;
+          data["cmd_pitch_error"] = (command_pitch - (-gimbal_ypr[1])) * kRadToDeg;
           data["fire_delta_angle"] = planned_armor_pose
             ? std::remainder(
                 std::atan2(planned_armor_pose->y(), planned_armor_pose->x()) -
@@ -1344,7 +1349,8 @@ int main(int argc, char** argv)
         }
         data["plan_armor_changed"] = plan_armor_changed ? 1 : 0;
         data["command_jump"] = fire_input.command_jump ? 1 : 0;
-        data["gimbal_pitch"] = gimbal_ypr[1] * kRadToDeg;
+        data["gimbal_pitch"] = gimbal_cmd_sample.gimbal_pitch_deg.value_or(
+          -gimbal_ypr[1] * kRadToDeg);
 
         // 整车预测数据
         if (predicted) {

@@ -29,6 +29,9 @@ struct PlannerTuning {
   double facing_angle_bad{25.0}; // degree
 };
 
+// 校验整套 L4 配置合法性；非法值或矛盾区间抛出 std::invalid_argument。
+void validatePlannerTuning(const PlannerTuning& tuning);
+
 // 从 YAML 加载 L4 人工调节参数。字段缺失时沿用结构体默认值；字段类型
 // 错误或组合不合法时抛出异常，避免带着危险参数继续运行。
 [[nodiscard]] PlannerTuning loadPlannerTuning(

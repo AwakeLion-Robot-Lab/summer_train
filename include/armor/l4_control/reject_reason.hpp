@@ -24,6 +24,8 @@ enum class RejectReason {
   MpcAimOutsidePlate,
   // 独立安装高度的两倍标准差超出有效受击半高。
   HeightUncertain,
+  // 锁心等板模式下，当前实际云台角的真实前向弹道未落入扣减弹径后的有效板面。
+  PlateHitMiss,
   NonFinite
 };
 

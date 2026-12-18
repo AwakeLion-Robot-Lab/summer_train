@@ -6,6 +6,7 @@
 #include "armor/l5_telemetry/aim_overlay.hpp"
 #include "armor/l5_telemetry/fps_counter.hpp"
 #include "armor/l5_telemetry/udp_json_sender.hpp"
+#include "plotjuggler_recorder/plotjuggler_telemetry.hpp"
 #include "sensor/camera/camera_calibration.hpp"
 #include "sensor/serial/serial_config.hpp"
 
@@ -228,6 +229,7 @@ inline int runRuneReplay(int argc, char** argv, Rune::Mode mode,
     std::optional<L6Telemetry::UdpJsonSender> plotter;
     if (debug.plot && !audit_only)
       plotter.emplace(debug.plot_host, static_cast<std::uint16_t>(debug.plot_port));
+    tools::plotjuggler::GimbalCommandAligner gimbal_cmd_aligner;
 
     const auto yaml = YAML::LoadFile(calibration_path);
     const auto calibration = L1Sensor::loadCameraCalibration(yaml["calibration"], calibration_path);
@@ -306,6 +308,7 @@ inline int runRuneReplay(int argc, char** argv, Rune::Mode mode,
       const bool visual_only = calibrated && (audit_only || (!has_pose && pose_option != "none"));
       int command_sector = -1;
       Rune::Status visual_status = Rune::Status::NoDetection;
+      std::optional<L1Sensor::SerialCommand> serial_cmd;
       if (full_pipeline) {
         L1Sensor::RobotState state;
         state.mode = mode == Rune::Mode::Small ? L1Sensor::WorkMode::SmallBuff : L1Sensor::WorkMode::BigBuff;
@@ -313,7 +316,7 @@ inline int runRuneReplay(int argc, char** argv, Rune::Mode mode,
         state.bullet_speed = bullet_speed;
         state.timestamp = frame.captured_at;
         // 与装甲板回放一致：规划和反馈使用录像时刻，播放速度不影响模型预热。
-        (void)rune.process(frame, state, frame.q_world_barrel, frame.captured_at);
+        serial_cmd = rune.process(frame, state, frame.q_world_barrel, frame.captured_at);
         const auto& command = rune.lastCommand();
         found_frames += command.found;
         if (command.found && !command.center_hold) command_sector = command.target_sector;
@@ -378,6 +381,9 @@ inline int runRuneReplay(int argc, char** argv, Rune::Mode mode,
                       {"yaw_rad", command.yaw_rad}, {"pitch_rad", command.pitch_rad}}}};
         if (const auto diagnostics = rune.detectorDiagnostics())
           telemetry["rune"]["detector_diagnostics"] = Rune::formatDetectionDiagnostics(*diagnostics);
+        const auto gimbal_cmd_sample = gimbal_cmd_aligner.update(
+          seconds, frame.q_world_barrel, serial_cmd);
+        tools::plotjuggler::writeGimbalCommandTelemetry(telemetry, gimbal_cmd_sample);
         (void)plotter->send(telemetry);
       }
       const double playback_fps = frame_rate.update();

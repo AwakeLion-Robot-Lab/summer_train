@@ -174,6 +174,8 @@ struct Geometry {
   double radius_m{0.0};
   double armor_half_width_m{0.0};
   double armor_half_height_m{0.0};
+  // R 标发光面相对圆靶灯面向相机方向（模型系 +z）的前凸偏置（米）。
+  double center_r_z_offset_m{0.0};
   double max_reprojection_error_px{8.0};
   // Optional measured boundary samples in metres in the SAME frame as the
   // five anchors: R=(0,0,0), target=(0,radius,0), +x toward right.
@@ -198,7 +200,8 @@ struct Geometry {
   double plane_window_duration_s{0.5};
   int plane_window_max_frames{30};
   int plane_window_min_frames{3};
-  double plane_window_max_gap_s{0.2};
+  // 依据 RMUC 2027 规则 P102，切板前灯效熄灭至多 200ms，留出帧间隔与处理裕量。
+  double plane_window_max_gap_s{0.35};
   double plane_window_max_center_jump_m{0.3};
   double plane_window_max_normal_angle_rad{0.35};
   double plane_window_max_rms_m{0.03};

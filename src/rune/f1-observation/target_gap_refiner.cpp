@@ -304,8 +304,9 @@ TargetGapRefinementResult refineTargetGapsFromImage(
       result.refined_ellipse, outward_direction, homography_target_to_image);
   if (!mapper) return result;
 
-  // 1. 沿环带 r ∈ [0.58, 0.81] 做极坐标采样，用径向中值抑制单点噪点。
-  constexpr std::array<double, 5> kProfileRadii{0.58, 0.64, kGapRadiusRatio, 0.76, 0.81};
+  // 1. 依据 RMUC 2027 图 5-21：中发光环外径 r=75/135=0.556，外发光环内径 r=115/135=0.852；
+  // 沿纯暗缺口环带 r ∈ [0.64, 0.80] 做极坐标采样，避开中发光环干扰并用高分位抑制点阵灯珠断档。
+  constexpr std::array<double, 5> kProfileRadii{0.64, 0.68, kGapRadiusRatio, 0.75, 0.80};
   std::array<float, kAzimuthSamples> profile{};
   std::vector<float> valid_samples;
   valid_samples.reserve(kAzimuthSamples);
@@ -324,7 +325,8 @@ TargetGapRefinementResult refineTargetGapsFromImage(
       continue;
     }
     std::sort(shell.begin(), shell.begin() + count);
-    profile[k] = shell[count / 2];
+    // 取次大与中值的均值，兼顾抑制单点噪点与保留离散点阵辐条峰值。
+    profile[k] = count >= 4 ? 0.5F * (shell[count - 2] + shell[count / 2]) : shell[count / 2];
     valid_samples.push_back(profile[k]);
     ++valid_azimuths;
   }
@@ -369,7 +371,73 @@ TargetGapRefinementResult refineTargetGapsFromImage(
   const double half_window = 22.0 * std::numbers::pi / 180.0;
   const int half_steps = std::clamp(int(std::ceil(half_window / dphi)), 10, 48);
   const int n_scan = 2 * half_steps + 1;
-  constexpr std::array<double, 5> kSpokeRadii{0.60, 0.65, kGapRadiusRatio, 0.75, 0.80};
+  constexpr std::array<double, 5> kSpokeRadii{0.64, 0.68, kGapRadiusRatio, 0.75, 0.80};
+  constexpr std::array<double, 7> kAggRadii{0.63, 0.66, 0.69, 0.72, 0.75, 0.78, 0.81};
+
+  const auto measurePulseOnProfile = [&](const std::array<float, 98>& vals, double nominal_phi,
+                                         double& left_out, double& right_out,
+                                         double& contrast_out) -> bool {
+    const int peak_margin = std::min(half_steps - 2,
+                                     std::max(3, int(std::ceil((12.0 * std::numbers::pi / 180.0) / dphi))));
+    int peak_idx = half_steps;
+    float peak_val = -1e9F;
+    for (int i = half_steps - peak_margin; i <= half_steps + peak_margin; ++i) {
+      if (vals[i] > peak_val) {
+        peak_val = vals[i];
+        peak_idx = i;
+      }
+    }
+    const double local_contrast = double(peak_val) - bg;
+    if (local_contrast < std::max(14.0, 0.25 * contrast)) return false;
+
+    int left_idx = -1;
+    float left_grad = 0.0F;
+    for (int i = std::max(1, peak_idx - half_steps + 1); i < peak_idx; ++i) {
+      const float g = vals[i + 1] - vals[i - 1];
+      if (g > left_grad) {
+        left_grad = g;
+        left_idx = i;
+      }
+    }
+    int right_idx = -1;
+    float right_grad = 0.0F;
+    for (int i = peak_idx + 1; i <= std::min(n_scan - 2, peak_idx + half_steps - 1); ++i) {
+      const float g = vals[i - 1] - vals[i + 1];
+      if (g > right_grad) {
+        right_grad = g;
+        right_idx = i;
+      }
+    }
+    const float min_edge_grad = float(std::max(10.0, 0.20 * local_contrast));
+    if (left_idx < 1 || right_idx < 1 || left_grad < min_edge_grad || right_grad < min_edge_grad)
+      return false;
+
+    const auto subpixelOffset = [&](int idx, bool rising) {
+      const auto gradAt = [&](int k) {
+        return rising ? (vals[k + 1] - vals[k - 1]) : (vals[k - 1] - vals[k + 1]);
+      };
+      if (idx <= 1 || idx >= n_scan - 2) return 0.0;
+      const float g0 = gradAt(idx - 1), g1 = gradAt(idx), g2 = gradAt(idx + 1);
+      const float denom = g0 - 2.0F * g1 + g2;
+      if (denom >= -1e-3F) return 0.0;
+      return double(std::clamp(0.5F * (g0 - g2) / denom, -0.5F, 0.5F));
+    };
+    const double left_phi = nominal_phi + (double(left_idx - half_steps) + subpixelOffset(left_idx, true)) * dphi;
+    const double right_phi = nominal_phi + (double(right_idx - half_steps) + subpixelOffset(right_idx, false)) * dphi;
+    const double width_deg = (right_phi - left_phi) * 180.0 / std::numbers::pi;
+    if (width_deg < 2.5 || width_deg > 34.0) return false;
+
+    const int flank_shift = std::max(2, int(std::round((6.0 * std::numbers::pi / 180.0) / dphi)));
+    const int l_flank = std::max(0, left_idx - flank_shift);
+    const int r_flank = std::min(n_scan - 1, right_idx + flank_shift);
+    const double dark_limit = bg + 0.45 * local_contrast;
+    if (double(vals[l_flank]) > dark_limit || double(vals[r_flank]) > dark_limit) return false;
+
+    left_out = left_phi;
+    right_out = right_phi;
+    contrast_out = local_contrast;
+    return true;
+  };
 
   for (int s = 0; s < 4; ++s) {
     const double nominal_phi = s * (0.5 * std::numbers::pi) + global_phase;
@@ -393,86 +461,59 @@ TargetGapRefinementResult refineTargetGapsFromImage(
       }
       if (!valid) continue;
 
-      // 在中心 ±12° 内寻找亮辐条峰值。
-      const int peak_margin = std::min(half_steps - 2,
-                                       std::max(3, int(std::ceil((12.0 * std::numbers::pi / 180.0) / dphi))));
-      int peak_idx = half_steps;
-      float peak_val = -1e9F;
-      for (int i = half_steps - peak_margin; i <= half_steps + peak_margin; ++i) {
-        if (vals[i] > peak_val) {
-          peak_val = vals[i];
-          peak_idx = i;
-        }
-      }
-      const double local_contrast = double(peak_val) - bg;
-      if (local_contrast < std::max(14.0, 0.25 * contrast)) continue;
-
-      // 左侧上升沿（暗到亮）亚像素梯度峰值。
-      int left_idx = -1;
-      float left_grad = 0.0F;
-      for (int i = std::max(1, peak_idx - half_steps + 1); i < peak_idx; ++i) {
-        const float g = vals[i + 1] - vals[i - 1];
-        if (g > left_grad) {
-          left_grad = g;
-          left_idx = i;
-        }
-      }
-      // 右侧下降沿（亮到暗）亚像素梯度峰值。
-      int right_idx = -1;
-      float right_grad = 0.0F;
-      for (int i = peak_idx + 1; i <= std::min(n_scan - 2, peak_idx + half_steps - 1); ++i) {
-        const float g = vals[i - 1] - vals[i + 1];
-        if (g > right_grad) {
-          right_grad = g;
-          right_idx = i;
-        }
-      }
-      const float min_edge_grad = float(std::max(10.0, 0.20 * local_contrast));
-      if (left_idx < 1 || right_idx < 1 || left_grad < min_edge_grad || right_grad < min_edge_grad)
-        continue;
-
-      const auto subpixelOffset = [&](int idx, bool rising) {
-        const auto gradAt = [&](int k) {
-          return rising ? (vals[k + 1] - vals[k - 1]) : (vals[k - 1] - vals[k + 1]);
-        };
-        if (idx <= 1 || idx >= n_scan - 2) return 0.0;
-        const float g0 = gradAt(idx - 1), g1 = gradAt(idx), g2 = gradAt(idx + 1);
-        const float denom = g0 - 2.0F * g1 + g2;
-        if (denom >= -1e-3F) return 0.0;
-        return double(std::clamp(0.5F * (g0 - g2) / denom, -0.5F, 0.5F));
-      };
-      const double left_phi = nominal_phi + (double(left_idx - half_steps) + subpixelOffset(left_idx, true)) * dphi;
-      const double right_phi = nominal_phi + (double(right_idx - half_steps) + subpixelOffset(right_idx, false)) * dphi;
-      const double width_deg = (right_phi - left_phi) * 180.0 / std::numbers::pi;
-      if (width_deg < 2.5 || width_deg > 34.0) continue;
-
-      // 校验辐条外侧确为暗缺口，排除大面积反光或亮块干扰。
-      const int flank_shift = std::max(2, int(std::round((6.0 * std::numbers::pi / 180.0) / dphi)));
-      const int l_flank = std::max(0, left_idx - flank_shift);
-      const int r_flank = std::min(n_scan - 1, right_idx + flank_shift);
-      const double dark_limit = bg + 0.45 * local_contrast;
-      if (double(vals[l_flank]) > dark_limit || double(vals[r_flank]) > dark_limit) continue;
-
+      double left_phi = 0.0, right_phi = 0.0, local_contrast = 0.0;
+      if (!measurePulseOnProfile(vals, nominal_phi, left_phi, right_phi, local_contrast)) continue;
       shell_left.push_back(left_phi);
       shell_right.push_back(right_phi);
       shell_mid.push_back(0.5 * (left_phi + right_phi));
       shell_contrast.push_back(local_contrast);
     }
 
-    if (shell_mid.size() < 2) continue;
-    const double mid_med = median(shell_mid);
-    const double left_med = median(shell_left);
-    const double right_med = median(shell_right);
-    double disp_sq = 0.0;
-    for (double m : shell_mid) disp_sq += (m - mid_med) * (m - mid_med);
-    const double shell_sigma = std::sqrt(disp_sq / double(shell_mid.size()));
-    if (shell_sigma > 6.0 * std::numbers::pi / 180.0) continue;
-    const double c_med = median(shell_contrast);
-    const double sigma_px = std::clamp(
-        std::hypot(arc_radius_px * shell_sigma, 16.0 / std::max(12.0, c_med) + 0.45),
-        0.6, 5.0);
-    spokes[s] = SpokeMeasurement{mid_med, left_med, right_med,
-                                 sigma_px / std::max(8.0, arc_radius_px), c_med};
+    bool measured_ok = false;
+    if (shell_mid.size() >= 2) {
+      const double mid_med = median(shell_mid);
+      const double left_med = median(shell_left);
+      const double right_med = median(shell_right);
+      double disp_sq = 0.0;
+      for (double m : shell_mid) disp_sq += (m - mid_med) * (m - mid_med);
+      const double shell_sigma = std::sqrt(disp_sq / double(shell_mid.size()));
+      if (shell_sigma <= 6.0 * std::numbers::pi / 180.0) {
+        const double c_med = median(shell_contrast);
+        const double sigma_px = std::clamp(
+            std::hypot(arc_radius_px * shell_sigma, 16.0 / std::max(12.0, c_med) + 0.45),
+            0.8, 5.0);
+        spokes[s] = SpokeMeasurement{mid_med, left_med, right_med,
+                                     sigma_px / std::max(8.0, arc_radius_px), c_med};
+        measured_ok = true;
+      }
+    }
+    // 离散点阵灯珠导致单一半径层采样锯齿失效时，改用径向 7 层 Top-2 均值聚合剖面重测该辐条。
+    if (!measured_ok) {
+      std::array<float, 98> agg_vals{};
+      bool valid = true;
+      for (int i = 0; i < n_scan; ++i) {
+        const double phi = nominal_phi + double(i - half_steps) * dphi;
+        std::array<float, 7> samples{};
+        int count = 0;
+        for (double r : kAggRadii) {
+          const auto px = mapper->polarToImage(r, phi);
+          if (px && inBilinearBounds(*px, bgr.size()))
+            samples[count++] = sampleDiff(bgr, *px, primary, opposite);
+        }
+        if (count < 4) {
+          valid = false;
+          break;
+        }
+        std::sort(samples.begin(), samples.begin() + count);
+        agg_vals[i] = 0.5F * (samples[count - 1] + samples[count - 2]);
+      }
+      double left_phi = 0.0, right_phi = 0.0, local_contrast = 0.0;
+      if (valid && measurePulseOnProfile(agg_vals, nominal_phi, left_phi, right_phi, local_contrast)) {
+        const double sigma_px = std::clamp(22.0 / std::max(12.0, local_contrast) + 0.85, 1.1, 5.0);
+        spokes[s] = SpokeMeasurement{0.5 * (left_phi + right_phi), left_phi, right_phi,
+                                     sigma_px / std::max(8.0, arc_radius_px), local_contrast};
+      }
+    }
   }
 
   // 4. 校验并精修 4 个暗缺口（编号 0, 2, 4, 6）及 4 个亮辐条（编号 1, 3, 5, 7）。
@@ -593,6 +634,33 @@ TargetGapRefinementResult refineTargetGapsFromImage(
     if (k % 2 == 1) ++result.measured_spokes;
     else ++result.measured_gaps;
   }
+  // 依据 RMUC 2027 图 5-21 正交十字刚体结构：当已有 3 条可靠辐条时，若缺失的第 4 条方向上
+  // 存在图像亮响应证据（排除遮挡），按刚体相位补全并赋予较大方差，避免单点闪烁丢失。
+  if (result.measured_spokes == 3) {
+    for (int s = 0; s < 4; ++s) {
+      const int slot = 2 * s + 1;
+      if (result.gap_points[slot]) continue;
+      const double phi0 = double(slot - 1) * (0.25 * std::numbers::pi) + rigid_phase;
+      float best_val = -1e9F;
+      for (int ia = -3; ia <= 3; ++ia) {
+        const double phi = phi0 + double(ia) * (2.5 * std::numbers::pi / 180.0);
+        for (double r : {0.66, kGapRadiusRatio, 0.76}) {
+          const auto px = mapper->polarToImage(r, phi);
+          if (px && inBilinearBounds(*px, bgr.size()))
+            best_val = std::max(best_val, sampleDiff(bgr, *px, primary, opposite));
+        }
+      }
+      if (double(best_val) - bg >= std::max(12.0, 0.16 * contrast)) {
+        const auto px = mapper->polarToImage(kGapRadiusRatio, phi0);
+        if (px && inImage(*px, bgr.size())) {
+          const double sigma_px = std::clamp(std::sqrt(rigid_var_phi * 4.0) * arc_radius_px + 1.2, 1.8, 5.5);
+          result.gap_points[slot] = *px;
+          result.gap_point_variances[slot] = float(sigma_px * sigma_px);
+          ++result.measured_spokes;
+        }
+      }
+    }
+  }
   return result;
 }
 
@@ -681,17 +749,25 @@ void refineGapPointsRigidHuber(
     const double pred_var = predicted_variances[i] > 0.0F ? double(predicted_variances[i]) : default_var;
     const double raw_dist = cv::norm(*current_points[i] - pred_px);
     const double rigid_dist = cv::norm(*current_points[i] - *aligned_px);
-    const double chi2_gate = std::sqrt(9.21 * (obs_var + pred_var));
-    if (raw_dist > gate_px || rigid_dist > std::max(3.0, chi2_gate)) {
+    const double chi2_gate = std::max(3.5, std::sqrt(9.21 * (obs_var + pred_var)));
+    if (raw_dist > gate_px || rigid_dist > gate_px) {
       current_points[i].reset();
       current_variances[i] = 0.0F;
       ++rejected_count;
       continue;
     }
+    // 刚体残差略超卡方门限但仍在靶环合理范围内时，采用 Huber 降权而非粗暴删除有效观测点。
+    double effective_obs_var = obs_var;
+    cv::Point2f prior_anchor = pred_px;
+    if (rigid_dist > chi2_gate) {
+      const double scale = rigid_dist / chi2_gate;
+      effective_obs_var = obs_var * scale * scale;
+      prior_anchor = *aligned_px;
+    }
     // 使用方差自适应卡尔曼增益融合预测与本帧亚像素观测，抑制高方差噪点。
     const double effective_pred_var = pred_var / std::clamp(double(alpha), 0.08, 0.95);
-    const double gain = std::clamp(effective_pred_var / (effective_pred_var + obs_var), 0.15, 0.85);
-    const cv::Point2f fused = float(gain) * (*current_points[i]) + float(1.0 - gain) * pred_px;
+    const double gain = std::clamp(effective_pred_var / (effective_pred_var + effective_obs_var), 0.15, 0.85);
+    const cv::Point2f fused = float(gain) * (*current_points[i]) + float(1.0 - gain) * prior_anchor;
     if (!inImage(fused, image_size)) {
       current_points[i].reset();
       current_variances[i] = 0.0F;
@@ -699,7 +775,7 @@ void refineGapPointsRigidHuber(
       continue;
     }
     current_points[i] = fused;
-    current_variances[i] = float(std::max(0.36, (1.0 - gain) * effective_pred_var));
+    current_variances[i] = float(std::max(1.5, (1.0 - gain) * effective_pred_var));
   }
 }
 

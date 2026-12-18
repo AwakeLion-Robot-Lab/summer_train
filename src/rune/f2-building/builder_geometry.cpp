@@ -16,6 +16,7 @@ bool validGeometry(const Geometry& g) {
   return std::isfinite(g.radius_m) && g.radius_m > 0 &&
     std::isfinite(g.armor_half_width_m) && g.armor_half_width_m > 0 &&
     std::isfinite(g.armor_half_height_m) && g.armor_half_height_m > 0 &&
+    std::isfinite(g.center_r_z_offset_m) && std::abs(g.center_r_z_offset_m) < g.radius_m &&
     g.radius_m > g.armor_half_height_m &&
     std::isfinite(g.max_reprojection_error_px) && g.max_reprojection_error_px > 0 &&
     g.refinement_iterations >= 0 && g.refinement_iterations <= 100 &&

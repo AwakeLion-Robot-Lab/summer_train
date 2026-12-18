@@ -222,7 +222,7 @@ Status Processor::observe(const Frame& frame) {
   auto pose = building_.run(observations, frame);
   if (!pose) {
     filter_.noteObservationGap();
-    if (follow_only_ && building_.hasHistory()) missed();
+    if (building_.hasHistory() || filter_.hasHistory()) missed();
     else resetTracking();
     return Status::PoseFailed;
   }
@@ -265,7 +265,7 @@ Status Processor::observe(const Frame& frame) {
   }
   const auto filtered=filter_.update(*pose,observations,frame);
   if (!filtered) {
-    if (follow_only_ && filter_.hasHistory()) missed();
+    if (filter_.hasHistory()) missed();
     else resetTracking();
     return Status::PoseFailed;
   }

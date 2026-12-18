@@ -1,23 +1,82 @@
-# 模式选择：1 = 装甲板，2 = 小能量机关，3 = 大能量机关。修改后重启程序。
+# 模式选择：1 = 装甲板，2 = 小能量机关，3 = 大能量机关，4 = 重装
 # 算法模式由此处决定，覆盖下位机 WorkMode；姿态、敌方颜色和弹速仍由串口提供。
 mode: 1
+
+# 重装模式（mode: 4）专用参数。仅在 mode = 4 时生效，自动覆写对应的弹道、延迟、锁心规划与开火门控。
+# 42mm / 45g 弹丸气动参数已按理论值填入，初速与发射延迟当前为占位默认值，上车前请按实测标定。
+heavy:
+  # 锁心等板策略：目标转速较高时锁预测车心正前缘等板，低速或静止时主动追踪装甲板。
+  center_aim:
+    # 目标自转转速阈值，单位 r/s（转/秒，1 r/s = 2π rad/s ≈ 6.283 rad/s）。
+    # 转速 >= enter_spin_rps（0.15 r/s ≈ 0.942 rad/s）时切入锁心等板；
+    # 转速 < exit_spin_rps（0.12 r/s ≈ 0.754 rad/s）或静止时主动追踪装甲板；都设 0 表示始终锁心。
+    enter_spin_rps: 0.15
+    exit_spin_rps: 0.12
+    # 预测命中时刻允许装甲板相对中心视线的最大偏角（deg）；0 表示仅按有效受击面与弹径自动换算。
+    max_center_angle_deg: 12.0
+    # true：开火前用当前实际云台角做真实三维弹道-运动板面求交，落点在扣减弹径后的有效区内才开火。
+    use_ballistic_plate_hit_gate: true
+    # 锁心稳定确认死区（deg）与连续确认帧数。
+    settle_yaw_deg: 1.5
+    settle_pitch_deg: 1.5
+    lock_stable_frames: 2
+
+  # 42mm / 45g 大弹丸弹道与弹速滤波（初速门限当前为占位默认值，需按实测额定初速微调）。
+  ballistic:
+    bullet_diameter_m: 0.042
+    # 二次气动阻力常数 c_q = 0.5*rho*Cd*A/m：rho=1.225 kg/m^3、Cd=0.47、D=0.042 m、m=0.045 kg -> 0.00886 m^-1。
+    quadratic_drag_coefficient_per_m: 0.00886
+    default_bullet_speed_mps: 16.0
+    min_bullet_speed_mps: 10.0
+    max_bullet_speed_mps: 20.0
+    speed_outlier_jump_mps: 2.0
+    speed_filter_window: 3
+    # 重装枪口相对云台旋转中心偏置 [L_x 前伸, d_y 左偏, d_z 上偏]，单位 m。
+    muzzle_offset_barrel_m: [0.0, 0.0, 0.0]
+
+  # 重装发射延迟（命令发布到弹丸实际出膛），单位 s；写 fire_delay_s 时同时覆盖高/低速两档。
+  latency:
+    fire_delay_s: 0.080
+    # 如需按目标转速分两档，可取消注释分别配置：
+    # high_speed_fire_delay_s: 0.080
+    # low_speed_fire_delay_s: 0.080
+    # decision_speed_rad_s: 8.0
+
+  # 重装云台 MPC：锁心轨迹沿车心平移本身已很平滑，默认关闭；开启时同样沿预测车心轨迹优化。
+  mpc:
+    enable: true
+    max_iterations: 50
+    yaw_min_acceleration_rad_s2: -20.0
+    yaw_max_acceleration_rad_s2: 20.0
+    pitch_min_acceleration_rad_s2: -30.0
+    pitch_max_acceleration_rad_s2: 30.0
+
+  # 重装火控覆盖（命中条件满足时持续置 shoot=1；开火总开关仍共用下方 fire.shoot_enable）。
+  fire:
+    stop_fire_on_temp_lost: true
+    stop_fire_on_aim_error: true
+    hit_margin_ratio: 0.85
+    # 有效受击面按弹丸半径收缩比例：1.0 表示扣减完整半径 21mm，防止 42mm 擦边跳弹。
+    bullet_radius_margin_scale: 1.0
+    min_yaw_tolerance_deg: 1.0
+    min_pitch_tolerance_deg: 1.0
 
 # 能量机关使用 SCUT 轮廓检测。
 rune:
   big_sector_tracking:
-    hold_ms: 75         # 原扇区短时失配后最多保持多久
-    confirmation_ms: 50  # 新扇区连续无歧义匹配多久后切换
+    hold_ms: 260         # 原扇区短时失配后最多保持多久（RMUC 2027 切板灭灯 <= 200 ms）
+    confirmation_ms: 45  # 新扇区连续无歧义匹配多久后切换
   detector:
     scut:
       red_threshold: 40
       blue_threshold: 15
       fallback_threshold_offset: 10
-      close_kernel: 15
+      close_kernel: 15   # 离散 LED 靶环/箭头桥接核（R 标已单独使用 3x3 闭运算提取）
       min_target_area: 60
       max_target_area: 100000
       min_center_area: 20
       max_center_area: 2500
-      min_center_rect_fill: 0.70
+      min_center_rect_fill: 0.55
       max_target_axis_ratio: 3.0
       radius_ratio_tolerance: 0.25
       max_arm_offset_ratio: 0.24
@@ -32,28 +91,29 @@ rune:
     track_numbered_points: true
     reobserve_target_rings: true
     refine_inactive_arm_edges: true
-    max_gap_s: 0.2
+    max_gap_s: 0.35
     # 只平滑图像运动补偿后的定位残差，保留图像中真实的转动/平移。
     measurement_time_constant_s: 0.16
-    min_correlation: 0.98
+    min_correlation: 0.92
   geometry:
-    radius_m: 0.70            # R 中心到靶心的距离
-    armor_half_width_m: 0.15  # 靶板切向半宽，左右关键点间距 0.30 m
-    armor_half_height_m: 0.15 # 靶板径向半高，内外关键点间距 0.30 m
-    # 依据 RMUC 2027 规则图 4-32、5-19、5-20 和同版场地 STEP 模型。
-    # 坐标单位为米，沿用现有五点模型的 z=0 平面。
+    radius_m: 0.70             # R 中心到靶心的距离（RMUC 2027 图 4-32 靶心圆 Ø1400 mm）
+    armor_half_width_m: 0.130  # 靶环外缘拟合半宽（RMUC 2027 图 5-21 最外亮环 Ø270 mm 对应 0.135 m；离散 LED 实测拟合 0.130 m）
+    armor_half_height_m: 0.130 # 靶环外缘拟合半高（同上；若换用实场/整圈漫反射灯板请按实际核准为 0.135 m）
+    center_r_z_offset_m: 0.19  # R 标盘相对五扇叶旋转平面沿靶面外法线的前凸量（m）；赛前请用 RMUC2027_V1.0.0.stp 或实场道具复核
+    # 依据 RMUC 2027 规则图 4-32、5-21（最外亮环 Ø270 mm、中间亮环 Ø150 mm）及当前靶环拟合半径。
+    # 坐标单位为米，叶片靶面锚点位于 z=0 平面，R 标位于 (0, 0, center_r_z_offset_m)。
     numbered_anchors_m:
       inactive:
-        # 靶心在 (0, 0.70)，按 SCUT 的 0.7037 倍靶盘半径确定缺口锚点。
+        # 靶心在 (0, 0.70)，按 SCUT 的 0.7037 倍靶环拟合半径确定 8 处暗缺口锚点（0.7037 * 0.130 = 0.09148 m；Ø270 mm 理论值为 0.09500 m）。
         gaps:
-          0: [-0.07464, 0.77464, 0.0]
-          1: [ 0.0,     0.80555, 0.0]
-          2: [ 0.07464, 0.77464, 0.0]
-          3: [ 0.10555, 0.70000, 0.0]
-          4: [ 0.07464, 0.62536, 0.0]
-          5: [ 0.0,     0.59445, 0.0]
-          6: [-0.07464, 0.62536, 0.0]
-          7: [-0.10555, 0.70000, 0.0]
+          0: [-0.06469, 0.76469, 0.0]
+          1: [ 0.0,     0.79148, 0.0]
+          2: [ 0.06469, 0.76469, 0.0]
+          3: [ 0.09148, 0.70000, 0.0]
+          4: [ 0.06469, 0.63531, 0.0]
+          5: [ 0.0,     0.60852, 0.0]
+          6: [-0.06469, 0.63531, 0.0]
+          7: [-0.09148, 0.70000, 0.0]
         # 流动箭头的图像包围框随灯效变化。
         fan: {}
       # 两种已激活灯效均可确认 0、1、2、3、5 号点。
@@ -72,7 +132,7 @@ rune:
           3: [ 0.1856, 0.3303, 0.0]
           5: [-0.1856, 0.3303, 0.0]
   small_warmup_s: 1.0
-  big_warmup_s: 2.0
+  big_warmup_s: 1.5
   # mpc_enable: true         # 不填写则沿用 planner_config.yaml 的 mpc.enable
   fire:
     # 开火开关统一使用下方顶层 fire.shoot_enable；此处只配置能量机关门限和节拍。

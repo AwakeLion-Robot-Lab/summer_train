@@ -1,5 +1,6 @@
 #include "runtime/auto_aim_runtime.hpp"
 #include "runtime/async_display.hpp"
+#include "runtime/gimbal_pose_predictor.hpp"
 #include "runtime/pose_detection_schedule.hpp"
 #include "runtime/pose_roi.hpp"
 #include "runtime/single_frame_pipeline.hpp"
@@ -18,6 +19,8 @@
 #include "l5_telemetry/logger.hpp"
 #include "l5_telemetry/math.hpp"
 #include "l5_telemetry/udp_json_sender.hpp"
+#include "plotjuggler_recorder/plotjuggler_recorder.hpp"
+#include "plotjuggler_recorder/plotjuggler_telemetry.hpp"
 #include "runtime/auto_aim_config.hpp"
 #include "runtime/armor_detector_factory.hpp"
 #include "runtime/l4_target_adapter.hpp"
@@ -53,7 +56,8 @@ struct FrameTiming {
   Clock::time_point captured_at{}, ready_at{}, queued_at{};
   double pose_wait_ms{0}, detect_ms{0}, estimate_ms{0}, plan_control_ms{0};
   unsigned detection_passes{0};
-  bool pose_overlap{false}, pose_roi_repair{false}, pose_timeout{false};
+  bool pose_overlap{false}, pose_roi_repair{false}, pose_timeout{false}, pose_predicted{false};
+  double pose_predict_lead_ms{0};
   double result_wait_ms{0};
   double camera_read_ms{0}, main_wait_ms{0}, draw_ms{0}, display_ms{0}, loop_ms{0};
   std::uint64_t stale_results{0};
@@ -129,6 +133,8 @@ nlohmann::json pipelineTiming(const FrameTiming& timing,
   data["pose_overlap"] = timing.pose_overlap;
   data["pose_roi_repair"] = timing.pose_roi_repair;
   data["pose_timeout"] = timing.pose_timeout;
+  data["pose_predicted"] = timing.pose_predicted;
+  data["pose_predict_lead_ms"] = timing.pose_predict_lead_ms;
   data["result_wait_ms"] = timing.result_wait_ms;
   data["stale_results"] = timing.stale_results;
   if (timing.filter_input_age_ms) data["filter_input_age_ms"] = *timing.filter_input_age_ms;
@@ -181,6 +187,15 @@ L2Perception::ArmorColor enemyArmorColor(
   return L2Perception::ArmorColor::Unknown;
 }
 
+template<class PoseSource>
+bool poseHistoryCovers(const PoseSource& serial, Clock::time_point timestamp) {
+  if constexpr (requires { serial.hasPoseCovering(timestamp); }) {
+    return serial.hasPoseCovering(timestamp);
+  } else {
+    return false;
+  }
+}
+
 // Shared by synchronous and pipelined execution. PoseSource is the serial worker
 // in production; deterministic replay supplies the same timestamped pose interface.
 template<class PoseSource, class Detector>
@@ -188,7 +203,8 @@ void processArmorVision(ArmorVisionPacket& packet,
                         Detector& armor_detector,
                         std::optional<L3Estimation::EskfTracker>& tracker,
                         const PoseSource& serial, bool serial_started, int pose_wait_ms,
-                        runtime::PoseOverlapState* overlap = nullptr) {
+                        runtime::PoseOverlapState* overlap = nullptr,
+                        const runtime::GimbalPosePredictor* pose_predictor = nullptr) {
   auto& frame = packet.image;
   auto& frame_timing = packet.timing;
   const auto timestamp = frame_timing.captured_at;
@@ -213,9 +229,18 @@ void processArmorVision(ArmorVisionPacket& packet,
   auto& image_pose = packet.image_pose;
   std::optional<cv::Rect> net_roi;
   const bool may_overlap = overlap && overlap->beginFrame();
-  if (may_overlap && tracker && tracker->ready() &&
-      tracker->state() == L3Estimation::TrackState::Tracking) {
-    if (const auto provisional = serial.roiPosePreview(timestamp)) {
+  if (may_overlap && tracker && tracker->ready() && !detect_before_pose &&
+      !poseHistoryCovers(serial, timestamp)) {
+    std::optional<Eigen::Quaterniond> provisional;
+    if (pose_predictor != nullptr) {
+      if (const auto predicted = pose_predictor->predictAt(timestamp)) {
+        provisional = predicted->rotation;
+      }
+    }
+    if (!provisional && tracker->state() == L3Estimation::TrackState::Tracking) {
+      provisional = serial.roiPosePreview(timestamp);
+    }
+    if (provisional) {
       net_roi = runtime::paddedPoseRoi(tracker->netFocusRoi(
         provisional, timestamp, frame.size(), armor_detector.net_aspect_ratio()), frame.size());
       frame_timing.pose_overlap = true;
@@ -223,11 +248,20 @@ void processArmorVision(ArmorVisionPacket& packet,
   }
   const auto resolve_pose = [&] {
     const auto started = Clock::now();
-    if (!serial.waitPoseUntil(timestamp, pose_deadline)) {
+    if (!poseHistoryCovers(serial, timestamp) &&
+        !serial.waitPoseUntil(timestamp, pose_deadline)) {
       frame_timing.pose_timeout = true;
       L6Telemetry::logDebug("gimbal pose wait timeout");
     }
     frame_timing.pose_wait_ms = milliseconds(Clock::now(), started);
+    if (pose_predictor != nullptr && !poseHistoryCovers(serial, timestamp)) {
+      if (const auto predicted = pose_predictor->predictAt(timestamp)) {
+        frame_timing.pose_predicted = true;
+        frame_timing.pose_predict_lead_ms = predicted->lead_seconds * 1e3;
+        image_pose = predicted->rotation;
+        return;
+      }
+    }
     image_pose = serial.gimbalPoseAt(timestamp);
   };
   const auto prepare_pose = [&] {
@@ -340,13 +374,8 @@ L2Perception::ArmorDetector makeArmorDetector(
 /********************************** debug **********************************/
 // 调试遥测的前向声明，定义在本文件末尾的 debug 段。放在那里是为了让 run()
 // 的主流程从上往下读不被打断——遥测不参与瞄准链路，整段删掉也不影响自瞄。
-void writeGimbalAndCommandTelemetry(
-  nlohmann::json& data,
-  const std::optional<Eigen::Quaterniond>& q_world_barrel,
-  const std::optional<L1Sensor::SerialCommand>& sent_command);
-
 nlohmann::json telemetryFrame(
-  const std::optional<Eigen::Quaterniond>& q_world_barrel,
+  const tools::plotjuggler::GimbalCommandSample& gimbal_cmd_sample,
   const L1Sensor::RobotState& state,
   const std::vector<L3Estimation::Armor>& observations,
   const std::optional<L3Estimation::EskfTarget>& target,
@@ -358,9 +387,7 @@ nlohmann::json telemetryFrame(
   std::chrono::steady_clock::time_point timestamp,
   int detect_count,
   std::uint64_t tracker_resets,
-  std::uint64_t plan_rejects,
-  const std::optional<L1Sensor::SerialCommand>& sent_command = std::nullopt,
-  std::optional<std::chrono::steady_clock::time_point> telemetry_time = std::nullopt);
+  std::uint64_t plan_rejects);
 /********************************** debug **********************************/
 
 } // namespace
@@ -378,11 +405,25 @@ void AutoAimRuntime::run() {
     auto_aim_config = loadAutoAimConfig("config/auto_aim.yaml");
     planner_tuning = L4Planning::loadPlannerTuning(
       "config/planner_config.yaml");
+    applyHeavyModeOverrides(auto_aim_config, planner_tuning, auto_aim_config.fire);
   } catch (const std::exception& error) {
     L6Telemetry::logError(
       "failed to load aiming configuration", error.what());
     running_ = false;
     return;
+  }
+  const bool armor_mode = isArmorMode(auto_aim_config.mode);
+  if (auto_aim_config.mode == AimMode::HeavyArmor) {
+    L6Telemetry::logInfo(
+      "heavy armor mode enabled (mode=4): bullet_diameter_m",
+      planner_tuning.planner.bullet_diameter,
+      "drag_cq", planner_tuning.planner.quadratic_drag_coefficient,
+      "default_speed_mps", planner_tuning.default_bullet_speed,
+      "fire_delay_s", planner_tuning.latency.low_speed_fire_delay,
+      "center_enter_rps", planner_tuning.planner.center_aim.enter_spin_rps,
+      "center_exit_rps", planner_tuning.planner.center_aim.exit_spin_rps,
+      "ballistic_plate_hit_gate", auto_aim_config.fire.use_ballistic_plate_hit_gate,
+      "mpc", planner_tuning.planner.enable_mpc);
   }
   auto camera = std::make_shared<L1Sensor::Camera>(config_path_);
   {
@@ -392,7 +433,7 @@ void AutoAimRuntime::run() {
   // 启动时只加载一次模型；每帧仅执行预处理、推理和 Decoder。
   L2Perception::ArmorDetector armor_detector;
   std::unique_ptr<RuneRuntime> rune;
-  if (auto_aim_config.mode == AimMode::Armor) {
+  if (armor_mode) {
     armor_detector = makeArmorDetector(auto_aim_config);
   } else {
     try {
@@ -409,9 +450,19 @@ void AutoAimRuntime::run() {
     }
   }
 
-  //配置并启动串口
+  //配置并启动串口，同时绑定云台 MPC 姿态预测器，在两帧串口数据间隔内预测未来云台方位角。
   auto serial_config = L1Sensor::loadSerialConfig("config/serial_config.yaml");
+  GimbalPosePredictorConfig gimbal_predictor_config;
+  gimbal_predictor_config.min_yaw_acceleration = planner_tuning.planner.min_yaw_acceleration;
+  gimbal_predictor_config.max_yaw_acceleration = planner_tuning.planner.max_yaw_acceleration;
+  gimbal_predictor_config.min_pitch_acceleration = planner_tuning.planner.min_pitch_acceleration;
+  gimbal_predictor_config.max_pitch_acceleration = planner_tuning.planner.max_pitch_acceleration;
+  GimbalPosePredictor gimbal_pose_predictor(gimbal_predictor_config);
   L1Sensor::SerialWorker serial(serial_config);
+  serial.setGimbalPoseCallback(
+    [&](const Eigen::Quaterniond& q_world_barrel, Clock::time_point pose_time) {
+      gimbal_pose_predictor.onMeasurement(q_world_barrel, pose_time);
+    });
   const bool serial_started = serial.start();
   if (!serial_started && serial_config.enable) {
     L6Telemetry::logWarn("Failed to start serial worker.");
@@ -422,7 +473,7 @@ void AutoAimRuntime::run() {
   const auto& camera_calibration = camera->calibration();
   if (!camera_calibration) {
     L6Telemetry::logWarn("Tracker disabled: camera calibration is missing");
-  } else if (auto_aim_config.mode == AimMode::Armor) {
+  } else if (armor_mode) {
     tracker.emplace(
       *camera_calibration,
       auto_aim_config.armor,
@@ -482,6 +533,7 @@ void AutoAimRuntime::run() {
     // Tracker is owned by the vision producer; reset it there or after join.
     planner.resetTracking();
     if (rune) rune->suspend();
+    gimbal_pose_predictor.clearCommand();
     sendSafeHold();
   };
 
@@ -516,6 +568,28 @@ void AutoAimRuntime::run() {
     L6Telemetry::logInfo(
       "telemetry enabled", plotter->host(), std::to_string(plotter->port()));
   }
+  const auto plotSeconds = [](Clock::time_point time_point) {
+    return std::chrono::duration<double>(time_point.time_since_epoch()).count();
+  };
+  tools::plotjuggler::GimbalCommandAligner gimbal_cmd_aligner;
+  tools::plotjuggler::GimbalCommandRecorder plotjuggler_recorder;
+  tools::plotjuggler::CtrlPHotkeyMonitor ctrl_p_monitor;
+  const auto handlePlotSaveHotkey = [&]() {
+    if (display && display->takePlotSaveRequested()) {
+      ctrl_p_monitor.notifyPressed();
+    }
+    if (!ctrl_p_monitor.takeTriggered()) {
+      return;
+    }
+    try {
+      const auto saved = plotjuggler_recorder.saveCsv();
+      L6Telemetry::logInfo(
+        "saved PlotJuggler cmd/gimbal CSV", saved.file_path.string(),
+        "samples", saved.sample_count);
+    } catch (const std::exception& error) {
+      L6Telemetry::logError("failed to save PlotJuggler cmd/gimbal CSV", error.what());
+    }
+  };
   const auto selected_mode = workMode(auto_aim_config.mode);
   L6Telemetry::logInfo("aiming mode selected by config/auto_aim.yaml:",
                       static_cast<int>(auto_aim_config.mode), L1Sensor::toString(selected_mode));
@@ -555,13 +629,14 @@ void AutoAimRuntime::run() {
     packet.state = serial.latestState();
     processArmorVision(packet, armor_detector, tracker, serial, serial_started,
                        serial_config.pose_wait_ms,
-                       auto_aim_config.runtime.pose_detection_overlap ? &pose_overlap_state : nullptr);
+                       auto_aim_config.runtime.pose_detection_overlap ? &pose_overlap_state : nullptr,
+                       &gimbal_pose_predictor);
     return packet;
   };
 
   using ArmorPipeline = SingleFramePipeline<ArmorVisionPacket>;
   std::unique_ptr<ArmorPipeline> armor_pipeline;
-  if (auto_aim_config.mode == AimMode::Armor && auto_aim_config.runtime.armor_pipeline) {
+  if (armor_mode && auto_aim_config.runtime.armor_pipeline) {
     armor_pipeline = std::make_unique<ArmorPipeline>(nextArmorFrame);
   }
   std::uint64_t stale_results = 0;
@@ -576,11 +651,12 @@ void AutoAimRuntime::run() {
   // ahead of planning/display; no FIFO of historical camera images is introduced.
   try {
     while (running_) {
+      handlePlotSaveHotkey();
       const auto loop_started = Clock::now();
       const bool draw_this_frame = overlay_enabled && (frame_index % overlay_every == 0);
       frame_timing = {};
       std::optional<ArmorVisionPacket> armor_packet;
-      if (auto_aim_config.mode == AimMode::Armor) {
+      if (armor_mode) {
         if (armor_pipeline) {
           ArmorVisionPacket packet;
           const auto status = armor_pipeline->readFor(packet, std::chrono::milliseconds(50));
@@ -612,7 +688,9 @@ void AutoAimRuntime::run() {
           sendSafeHold();
           if (plotter) {
             (void)plotter->send(nlohmann::json{
-              {"pipeline", pipelineTiming(frame_timing, serial)}, {"result_rejected", true}});
+              {"t", plotSeconds(Clock::now())},
+              {"pipeline", pipelineTiming(frame_timing, serial)},
+              {"result_rejected", true}});
           }
           continue;
         }
@@ -634,7 +712,7 @@ void AutoAimRuntime::run() {
       const auto state = armor_packet ? armor_packet->state : serial.latestState();
       // 图像检测不依赖串口。缺少反馈时只做整图检测，保持停瞄，
       // 不构造虚假的姿态、敌方颜色或跟踪目标。
-      if (auto_aim_config.mode == AimMode::Armor && (!serial_started || !state)) {
+      if (armor_mode && (!serial_started || !state)) {
         stopAimSession();
         const auto& perception = armor_packet->perception;
         if (Clock::now() - last_armor_detection_only_log >= std::chrono::seconds(2)) {
@@ -672,13 +750,14 @@ void AutoAimRuntime::run() {
               const auto plan_start = std::chrono::steady_clock::now();
               const auto fresh_state = serial.latestState();
               const auto& effective_state = fresh_state ? *fresh_state : *state;
-              const auto actual_pose = serial.latestGimbalPose();
               // 规划与控制耗时以平滑前馈计入规划时刻，并保持单调不倒退。
               const auto plan_lead = std::chrono::duration_cast<Clock::duration>(
                 std::chrono::duration<double, std::milli>(
                   std::clamp(plan_control_ema_ms, 0.0, 15.0)));
               const auto plan_time = std::max(plan_start + plan_lead, last_plan_time);
               last_plan_time = plan_time;
+              // 规划与火控直接使用最新实测云台姿态，避免无滞后预测器与真实云台响应形成振荡闭环。
+              const auto actual_pose = serial.latestGimbalPose();
               planner_context.planning_time = plan_time;
               auto planning_state = effective_state;
               planning_state.timestamp = plan_time;
@@ -723,6 +802,16 @@ void AutoAimRuntime::run() {
                 effective_bullet_speed_valid, compute_hit_diagnostics);
               if (command) {
                 sendCommand(*command);
+                if (plan.valid) {
+                  constexpr double kDegToRad = std::numbers::pi / 180.0;
+                  gimbal_pose_predictor.updatePlan(
+                    plan,
+                    serial_config.command_yaw_offset_deg * kDegToRad,
+                    serial_config.command_pitch_offset_deg * kDegToRad,
+                    plan_time);
+                } else if (last_mcu_command) {
+                  gimbal_pose_predictor.updateDirectCommand(*last_mcu_command, Clock::now());
+                }
               }
               frame_timing.plan_control_ms = milliseconds(Clock::now(), plan_start);
               const double measured_ms = std::clamp(frame_timing.plan_control_ms, 0.0, 15.0);
@@ -761,6 +850,7 @@ void AutoAimRuntime::run() {
             } else {
               // Idle 继续预热识别与预测，但不运行选板、不输出开火命令。
               planner.resetTracking();
+              gimbal_pose_predictor.clearCommand();
               sendSafeHold();
             }
 
@@ -832,18 +922,23 @@ void AutoAimRuntime::run() {
               fire_stats_started = stats_time;
               fire_stats_serial_tx = tx_count;
             }
+            const auto telemetry_time = Clock::now();
+            const auto telemetry_pose = serial.latestGimbalPose();
+            const auto gimbal_cmd_sample = gimbal_cmd_aligner.update(
+              plotSeconds(telemetry_time),
+              telemetry_pose ? telemetry_pose : image_pose,
+              last_mcu_command);
+            plotjuggler_recorder.record(gimbal_cmd_sample);
             if (plotter) {
               static const std::vector<L3Estimation::Armor> kNoObservations;
-              const auto telemetry_time = Clock::now();
-              const auto telemetry_pose = serial.latestGimbalPose();
               const auto latest_state = serial.latestState();
               auto telemetry = telemetryFrame(
-                telemetry_pose ? telemetry_pose : image_pose,
+                gimbal_cmd_sample,
                 latest_state ? *latest_state : *state,
                 kNoObservations, target, track_state, plan,
                 controller.lastDecision(), command.has_value(), serial, timestamp,
                 armor_packet->match_count, armor_packet->tracker_drops,
-                plan_reject_count, last_mcu_command, telemetry_time);
+                plan_reject_count);
               telemetry["pipeline"] = pipelineTiming(frame_timing, serial);
               (void)plotter->send(telemetry);
             }
@@ -926,12 +1021,24 @@ void AutoAimRuntime::run() {
                 runDetect(*initial_color);
               }
               const auto pose_wait_started = Clock::now();
-              (void)serial.waitPoseUntil(timestamp, pose_deadline);
+              if (!serial.hasPoseCovering(timestamp) &&
+                  !serial.waitPoseUntil(timestamp, pose_deadline)) {
+                frame_timing.pose_timeout = true;
+              }
               frame_timing.pose_wait_ms = milliseconds(Clock::now(), pose_wait_started);
-              input.q_world_barrel = serial.gimbalPoseAt(timestamp);
+              if (!serial.hasPoseCovering(timestamp)) {
+                if (const auto predicted = gimbal_pose_predictor.predictAt(timestamp)) {
+                  frame_timing.pose_predicted = true;
+                  frame_timing.pose_predict_lead_ms = predicted->lead_seconds * 1e3;
+                  input.q_world_barrel = predicted->rotation;
+                } else {
+                  input.q_world_barrel = serial.gimbalPoseAt(timestamp);
+                }
+              } else {
+                input.q_world_barrel = serial.gimbalPoseAt(timestamp);
+              }
               rune_feedback = serial.latestState();
               feedback_color = enemyRuneColor(rune_feedback);
-              const auto actual_pose = serial.latestGimbalPose();
               if (rune_feedback && feedback_color) {
                 if (!detected_color || *detected_color != *feedback_color) {
                   runDetect(*feedback_color);
@@ -951,11 +1058,16 @@ void AutoAimRuntime::run() {
                   }
                   last_rune_diagnostic_log = Clock::now();
                 }
-                // 图像处理耗时计入图像年龄，规划及反馈使用处理完成后的时刻。
+                // 图像处理耗时计入图像年龄，规划及反馈使用最新实测云台姿态。
                 const auto command_at = std::chrono::steady_clock::now();
+                const auto actual_pose = serial.latestGimbalPose();
                 if (auto command = rune->process(input, *rune_feedback, actual_pose, command_at)) {
                   sendCommand(*command, rune->lastCommand().single_shoot);
+                  if (last_mcu_command) {
+                    gimbal_pose_predictor.updateDirectCommand(*last_mcu_command, command_at);
+                  }
                 } else {
+                  gimbal_pose_predictor.clearCommand();
                   sendSafeHold();
                 }
                 // Rune::process 包含轮廓、PnP、估计、规划及控制。
@@ -972,17 +1084,19 @@ void AutoAimRuntime::run() {
               rune->suspend();
               sendSafeHold();
             }
+            const auto telemetry_time = Clock::now();
+            const auto telemetry_pose = serial.latestGimbalPose();
+            const auto gimbal_cmd_sample = gimbal_cmd_aligner.update(
+              plotSeconds(telemetry_time),
+              telemetry_pose ? telemetry_pose : input.q_world_barrel,
+              last_mcu_command);
+            plotjuggler_recorder.record(gimbal_cmd_sample);
             if (plotter) {
-              const auto telemetry_time = Clock::now();
-              const auto telemetry_pose = serial.latestGimbalPose();
               nlohmann::json telemetry{
-                  {"t", std::chrono::duration<double>(telemetry_time.time_since_epoch()).count()},
+                  {"t", gimbal_cmd_sample.t_seconds},
                   {"mode", static_cast<int>(auto_aim_config.mode)},
                   {"pipeline", pipelineTiming(frame_timing, serial)}};
-              writeGimbalAndCommandTelemetry(
-                telemetry,
-                telemetry_pose ? telemetry_pose : input.q_world_barrel,
-                last_mcu_command);
+              tools::plotjuggler::writeGimbalCommandTelemetry(telemetry, gimbal_cmd_sample);
               (void)plotter->send(telemetry);
             }
             if (overlay_enabled && frame_index % auto_aim_config.debug.overlay_every == 0) {
@@ -1030,7 +1144,7 @@ void AutoAimRuntime::run() {
           frame_timing.display_ms = milliseconds(Clock::now(), display_started);
         }
         if (display) {
-          if (display->takeSaveRequested() && auto_aim_config.mode != AimMode::Armor) {
+          if (display->takeSaveRequested() && !armor_mode) {
             save_rune_frame = true;
           }
           if (display->quitRequested()) {
@@ -1038,11 +1152,16 @@ void AutoAimRuntime::run() {
           }
         }
       }
+      handlePlotSaveHotkey();
       frame_timing.loop_ms = milliseconds(Clock::now(), loop_started);
       if (overlay_enabled || plotter) {
         if (const auto report = performance.add(frame_timing, serial_started && state.has_value())) {
           L6Telemetry::logInfo("runtime performance", report->dump());
-          if (plotter) (void)plotter->send(nlohmann::json{{"runtime_perf", *report}});
+          if (plotter) {
+            (void)plotter->send(nlohmann::json{
+              {"t", plotSeconds(Clock::now())},
+              {"runtime_perf", *report}});
+          }
         }
       }
       /******************************* debug ********************************/
@@ -1060,6 +1179,7 @@ void AutoAimRuntime::run() {
   armor_pipeline.reset();
   if (tracker) tracker->reset();
   stopAimSession();
+  serial.setGimbalPoseCallback({});
   serial.stop();
   camera->stop();
   {
@@ -1089,44 +1209,12 @@ void AutoAimRuntime::stop() {
 // 以下只服务调试，不参与瞄准链路。debug.plot 关闭时一次都不会被调用。
 namespace {
 
-// 写入实时云台实际姿态 gimbal/ 与实际下发给下位机的控制指令 cmd/。
-// 两者均使用 degree 且 pitch 统一按向上为正，同图即可直接观察云台跟随拟合。
-void writeGimbalAndCommandTelemetry(
-  nlohmann::json& data,
-  const std::optional<Eigen::Quaterniond>& q_world_barrel,
-  const std::optional<L1Sensor::SerialCommand>& sent_command)
-{
-  constexpr double kRadToDeg = 180.0 / std::numbers::pi;
-  std::optional<double> gimbal_yaw;
-  std::optional<double> gimbal_pitch;
-  if (q_world_barrel) {
-    const Eigen::Vector3d ypr =
-      L6Telemetry::eulers(q_world_barrel->toRotationMatrix(), 2, 1, 0);
-    gimbal_yaw = L6Telemetry::limit_rad(ypr[0]);
-    gimbal_pitch = -ypr[1];
-    data["gimbal"]["yaw"] = *gimbal_yaw * kRadToDeg;
-    data["gimbal"]["pitch"] = *gimbal_pitch * kRadToDeg;
-  }
-  if (sent_command) {
-    const double cmd_yaw = L6Telemetry::limit_rad(sent_command->yaw);
-    const double cmd_pitch = -sent_command->pitch;
-    data["cmd"]["yaw"] = cmd_yaw * kRadToDeg;
-    data["cmd"]["pitch"] = cmd_pitch * kRadToDeg;
-    data["cmd"]["shoot"] = sent_command->shoot ? 1 : 0;
-    if (gimbal_yaw && gimbal_pitch) {
-      data["cmd"]["yaw_err"] =
-        L6Telemetry::limit_rad(*gimbal_yaw - cmd_yaw) * kRadToDeg;
-      data["cmd"]["pitch_err"] = (*gimbal_pitch - cmd_pitch) * kRadToDeg;
-    }
-  }
-}
-
 // PlotJuggler 遥测。**分节点是硬要求**：实测云台姿态 gimbal/、下发指令 cmd/
 // 和规划姿态 aim/ 必须落在曲线树的不同分支上，便于直接叠加观测跟随拟合；
 // 同理观测 obs/ 与滤波结果 ekf/ 也不能混在一层。
 // 角度统一转成 degree、时间统一转成 ms——曲线是给人看的，不是给代码读的。
 nlohmann::json telemetryFrame(
-  const std::optional<Eigen::Quaterniond>& q_world_barrel,
+  const tools::plotjuggler::GimbalCommandSample& gimbal_cmd_sample,
   const L1Sensor::RobotState& state,
   const std::vector<L3Estimation::Armor>& observations,
   const std::optional<L3Estimation::EskfTarget>& target,
@@ -1138,18 +1226,15 @@ nlohmann::json telemetryFrame(
   std::chrono::steady_clock::time_point timestamp,
   int detect_count,
   std::uint64_t tracker_resets,
-  std::uint64_t plan_rejects,
-  const std::optional<L1Sensor::SerialCommand>& sent_command,
-  std::optional<std::chrono::steady_clock::time_point> telemetry_time)
+  std::uint64_t plan_rejects)
 {
   constexpr double kRadToDeg = 180.0 / std::numbers::pi;
   nlohmann::json data;
 
-  const auto plot_time = telemetry_time.value_or(timestamp);
-  data["t"] = std::chrono::duration<double>(plot_time.time_since_epoch()).count();
+  data["t"] = gimbal_cmd_sample.t_seconds;
 
   // gimbal/ 与 cmd/: 实时实测云台姿态与实际下发给下位机的控制指令。
-  writeGimbalAndCommandTelemetry(data, q_world_barrel, sent_command);
+  tools::plotjuggler::writeGimbalCommandTelemetry(data, gimbal_cmd_sample);
   data["gimbal"]["bullet_speed"] = state.bullet_speed;
   data["gimbal"]["bullet_speed_filtered"] = plan.bullet_speed;
   data["gimbal"]["heat"] = state.heat;
@@ -1251,10 +1336,19 @@ nlohmann::json telemetryFrame(
     const double command_pitch = plan.using_MPC && !plan.samples.empty()
       ? plan.samples.front().pitch
       : plan.pitch;
-    data["aim"]["yaw"] = command_yaw * kRadToDeg;
+    double aim_yaw_deg = L6Telemetry::limit_rad(command_yaw) * kRadToDeg;
+    if (gimbal_cmd_sample.gimbal_yaw_deg) {
+      constexpr double kDegToRad = std::numbers::pi / 180.0;
+      const double gimbal_yaw_rad = *gimbal_cmd_sample.gimbal_yaw_deg * kDegToRad;
+      aim_yaw_deg =
+        (gimbal_yaw_rad + L6Telemetry::limit_rad(command_yaw - gimbal_yaw_rad)) * kRadToDeg;
+    }
+    data["aim"]["yaw"] = aim_yaw_deg;
     data["aim"]["pitch"] = command_pitch * kRadToDeg;
   }
   data["aim"]["armor_id"] = plan.armor_id;
+  data["aim"]["center_aim"] = plan.center_aim_active ? 1 : 0;
+  data["aim"]["bullet_diameter_mm"] = plan.bullet_diameter * 1e3;
   data["aim"]["using_mpc"] = plan.using_MPC ? 1 : 0;
   data["aim"]["mpc_feasible"] = plan.mpc_aim_feasible ? 1 : 0;
   data["aim"]["u_mm"] = plan.in_plate_aim.offset.x() * 1e3;

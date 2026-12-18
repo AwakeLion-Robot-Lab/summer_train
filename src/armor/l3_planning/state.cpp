@@ -389,4 +389,102 @@ SelectionResult Planner::selectArmor(
   return finish(nullptr, false, SelectionReason::NoCandidate);
 }
 
+SelectionResult Planner::selectCenterTarget(
+  const ArmorCandidate& candidate,
+  bool observation_fresh,
+  TimePoint selection_time,
+  const PlannerConfig& config)
+{
+  const auto set_phase =
+    [this, selection_time](ArmorTrackingPhase phase) {
+      if (tracking_state_.phase != phase) {
+        tracking_state_.phase = phase;
+        tracking_state_.phase_started_at = selection_time;
+      }
+    };
+  const auto finish =
+    [this](const ArmorCandidate* selected,
+           bool tracked_ready,
+           SelectionReason reason) {
+      SelectionResult result;
+      result.phase = tracking_state_.phase;
+      result.tracked_ready = tracked_ready;
+      result.reason = reason;
+      if (selected != nullptr) {
+        result.selected = *selected;
+        result.valid = selected->valid;
+      }
+      return result;
+    };
+
+  if (!candidate.valid) {
+    ++tracking_state_.current_lost_frames;
+    if (tracking_state_.current_lost_frames <= config.max_lost_frames) {
+      return finish(nullptr, false, SelectionReason::NoCandidate);
+    }
+    resetTracking();
+    return finish(nullptr, false, SelectionReason::NoCandidate);
+  }
+  tracking_state_.current_lost_frames = 0;
+
+  const double yaw_threshold = config.center_aim.settle_yaw_deg * kPi / 180.0;
+  const double pitch_threshold = config.center_aim.settle_pitch_deg * kPi / 180.0;
+  const bool settled =
+    std::isfinite(candidate.aim_yaw_error)
+    && std::isfinite(candidate.aim_pitch_error)
+    && candidate.aim_yaw_error <= yaw_threshold
+    && candidate.aim_pitch_error <= pitch_threshold;
+  const int required_stable = std::max(1, config.center_aim.lock_stable_frames);
+
+  switch (tracking_state_.phase) {
+    case ArmorTrackingPhase::Unlocked:
+    case ArmorTrackingPhase::Switching: {
+      tracking_state_.next_armor_id = candidate.armor.armor_id;
+      if (settled) {
+        set_phase(ArmorTrackingPhase::Stabilizing);
+        tracking_state_.next_stable_frames = observation_fresh ? 1 : 0;
+        if (tracking_state_.next_stable_frames >= required_stable) {
+          tracking_state_.current_armor_id = candidate.armor.armor_id;
+          tracking_state_.next_armor_id.reset();
+          tracking_state_.next_stable_frames = 0;
+          set_phase(ArmorTrackingPhase::Tracking);
+          return finish(&candidate, observation_fresh, SelectionReason::LockConfirmed);
+        }
+        return finish(&candidate, false, SelectionReason::Stabilizing);
+      }
+      set_phase(ArmorTrackingPhase::Switching);
+      tracking_state_.next_stable_frames = 0;
+      return finish(&candidate, false, SelectionReason::InitialLock);
+    }
+
+    case ArmorTrackingPhase::Stabilizing: {
+      tracking_state_.next_armor_id = candidate.armor.armor_id;
+      if (!settled) {
+        tracking_state_.next_stable_frames = 0;
+        set_phase(ArmorTrackingPhase::Switching);
+        return finish(&candidate, false, SelectionReason::SwitchToCandidate);
+      }
+      tracking_state_.next_stable_frames =
+        observation_fresh ? (tracking_state_.next_stable_frames + 1) : 0;
+      if (tracking_state_.next_stable_frames >= required_stable) {
+        tracking_state_.current_armor_id = candidate.armor.armor_id;
+        tracking_state_.next_armor_id.reset();
+        tracking_state_.next_stable_frames = 0;
+        set_phase(ArmorTrackingPhase::Tracking);
+        return finish(&candidate, observation_fresh, SelectionReason::LockConfirmed);
+      }
+      return finish(&candidate, false, SelectionReason::Stabilizing);
+    }
+
+    case ArmorTrackingPhase::Tracking: {
+      // 锁心模式锁定的是整车中心，装甲板轮换经过中心线时不触发切板断火。
+      tracking_state_.current_armor_id = candidate.armor.armor_id;
+      return finish(&candidate, observation_fresh, SelectionReason::KeepCurrent);
+    }
+  }
+
+  tracking_state_ = {};
+  return finish(nullptr, false, SelectionReason::NoCandidate);
+}
+
 }  // namespace L4Planning

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "latest_buffer.hpp"
+#include "plotjuggler_recorder/plotjuggler_recorder.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -41,6 +42,10 @@ public:
     return save_requested_.exchange(false, std::memory_order_relaxed);
   }
 
+  bool takePlotSaveRequested() noexcept {
+    return plot_save_requested_.exchange(false, std::memory_order_relaxed);
+  }
+
   void stop() {
     buffer_.close();
     worker_.request_stop();
@@ -64,11 +69,16 @@ private:
         if (status == tools::LatestBuffer<cv::Mat>::ReadStatus::Value && !frame.empty()) {
           cv::imshow(window_name_, frame);
         }
-        const int key = cv::waitKey(1);
-        if (key == 's' || key == 'S') {
-          save_requested_.store(true, std::memory_order_relaxed);
-        } else if (key == 27 || key == 'q' || key == 'Q') {
-          quit_requested_.store(true, std::memory_order_relaxed);
+        const int key = cv::waitKeyEx(1);
+        if (tools::plotjuggler::isOpenCvCtrlP(key)) {
+          plot_save_requested_.store(true, std::memory_order_relaxed);
+        } else if (key >= 0) {
+          const int low = key & 0xFF;
+          if (low == 's' || low == 'S') {
+            save_requested_.store(true, std::memory_order_relaxed);
+          } else if (low == 27 || low == 'q' || low == 'Q') {
+            quit_requested_.store(true, std::memory_order_relaxed);
+          }
         }
       }
     } catch (...) {
@@ -86,6 +96,7 @@ private:
   tools::LatestBuffer<cv::Mat> buffer_;
   std::atomic<bool> quit_requested_{false};
   std::atomic<bool> save_requested_{false};
+  std::atomic<bool> plot_save_requested_{false};
   std::jthread worker_;
 };
 

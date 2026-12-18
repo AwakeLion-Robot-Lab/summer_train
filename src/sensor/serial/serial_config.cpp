@@ -91,6 +91,10 @@ void normalize(SerialConfig &config) {
   config.reconnect_interval_ms = std::max(config.reconnect_interval_ms, 1);
   config.rx_buffer_size = std::max<std::size_t>(config.rx_buffer_size, 1);
   config.pose_wait_ms = std::max(config.pose_wait_ms, 0);
+  if (!std::isfinite(config.imu_delay_ms) || config.imu_delay_ms < 0.0) {
+    L6Telemetry::logWarn("serial config imu_delay_ms invalid, use zero");
+    config.imu_delay_ms = 0.0;
+  }
   if (!std::isfinite(config.command_yaw_offset_deg)) {
     L6Telemetry::logWarn("serial config yaw offset invalid, use zero");
     config.command_yaw_offset_deg = 0.0;
@@ -123,6 +127,7 @@ SerialConfig loadSerialConfig(const std::string &config_path) {
   config.packet_loss_check_enable = readOptional(
       yaml, "packet_loss_check_enable", config.packet_loss_check_enable);
   config.pose_wait_ms = readOptional(yaml, "pose_wait_ms", config.pose_wait_ms);
+  config.imu_delay_ms = readOptional(yaml, "imu_delay_ms", config.imu_delay_ms);
   config.command_feedforward = readOptional(
       yaml, "command_feedforward", config.command_feedforward);
   config.command_yaw_offset_deg = readOptional(
@@ -141,6 +146,9 @@ SerialConfig loadSerialConfig(const std::string &config_path) {
   }
 
   normalize(config);
+  if (config.imu_delay_ms > 0.0) {
+    L6Telemetry::logInfo("serial config applies imu_delay_ms", config.imu_delay_ms);
+  }
   return config;
 }
 

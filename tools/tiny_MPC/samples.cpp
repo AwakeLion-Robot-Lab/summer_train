@@ -1,5 +1,6 @@
 #include "l3_planning/tiny_mpc.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 
@@ -36,6 +37,12 @@ std::vector<AimSample> makeTinyMpcSamples(
     return samples;
   }
 
+  const double alpha = (reference.use_initial_state
+      && std::isfinite(reference.control_substep_seconds)
+      && reference.control_substep_seconds > 0.0)
+    ? std::clamp(reference.control_substep_seconds, 0.0, kTinyMpcStepSeconds)
+    : 0.0;
+
   samples.reserve(reference.horizon - reference.control_index);
   for (std::size_t index = reference.control_index;
        index < reference.horizon;
@@ -45,13 +52,20 @@ std::vector<AimSample> makeTinyMpcSamples(
       first_execute_time,
       static_cast<double>(index - reference.control_index)
         * kTinyMpcStepSeconds);
-    sample.yaw = normalizeAngle(
-      reference.yaw_origin + solution.yaw.angle[index]);
-    sample.pitch = solution.pitch.angle[index];
-    sample.yaw_rate = solution.yaw.angular_velocity[index];
-    sample.pitch_rate = solution.pitch.angular_velocity[index];
-    sample.yaw_acceleration = solution.yaw.acceleration[index];
-    sample.pitch_acceleration = solution.pitch.acceleration[index];
+    const double yaw_acc = solution.yaw.acceleration[index];
+    const double pitch_acc = solution.pitch.acceleration[index];
+    const double yaw_rel = solution.yaw.angle[index]
+      + solution.yaw.angular_velocity[index] * alpha
+      + 0.5 * yaw_acc * alpha * alpha;
+    const double pitch_val = solution.pitch.angle[index]
+      + solution.pitch.angular_velocity[index] * alpha
+      + 0.5 * pitch_acc * alpha * alpha;
+    sample.yaw = normalizeAngle(reference.yaw_origin + yaw_rel);
+    sample.pitch = pitch_val;
+    sample.yaw_rate = solution.yaw.angular_velocity[index] + yaw_acc * alpha;
+    sample.pitch_rate = solution.pitch.angular_velocity[index] + pitch_acc * alpha;
+    sample.yaw_acceleration = yaw_acc;
+    sample.pitch_acceleration = pitch_acc;
     if (index > 0) {
       sample.yaw_jerk =
         (solution.yaw.acceleration[index]

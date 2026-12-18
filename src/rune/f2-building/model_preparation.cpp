@@ -71,7 +71,7 @@ BuildingStage::BuildingStage(Geometry geometry, bool use_numbered_anchors, bool 
   }
   anchors_={{0,g.radius_m+g.armor_half_height_m,0},
             {-g.armor_half_width_m,g.radius_m,0},{g.armor_half_width_m,g.radius_m,0},
-            {0,g.radius_m-g.armor_half_height_m,0},{0,0,0}};
+            {0,g.radius_m-g.armor_half_height_m,0},{0,0,g.center_r_z_offset_m}};
   const auto cache=[&](const BladeModel& source) {
     CachedModel model;
     const std::array<const std::vector<cv::Point3d>*,3> boundaries{

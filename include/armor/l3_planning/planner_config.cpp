@@ -27,7 +27,9 @@ void readOptional(
   return std::isfinite(value) && value > 0.0;
 }
 
-void validate(const PlannerTuning& tuning)
+}  // namespace
+
+void validatePlannerTuning(const PlannerTuning& tuning)
 {
   const auto& bsf = tuning.bullet_speed_filter;
   const bool bullet_filter_valid =
@@ -53,8 +55,6 @@ void validate(const PlannerTuning& tuning)
       "planner configuration contains invalid values or inconsistent ranges");
   }
 }
-
-}  // namespace
 
 PlannerTuning loadPlannerTuning(const std::string& config_path)
 {
@@ -243,7 +243,7 @@ PlannerTuning loadPlannerTuning(const std::string& config_path)
   readOptional(
     pitch, "max_acceleration_rad_s2", config.max_pitch_acceleration);
 
-  validate(tuning);
+  validatePlannerTuning(tuning);
   return tuning;
 }
 

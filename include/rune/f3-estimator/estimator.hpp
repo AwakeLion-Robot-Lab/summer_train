@@ -10,8 +10,8 @@
 namespace Rune {
 
 struct EstimatorConfig {
-  double max_gap_s{0.25};
-  double max_speed_rad_s{6.0};
+  double max_gap_s{0.35};
+  double max_speed_rad_s{3.5};
   unsigned min_samples{3};
   MotionFitConfig fit{};
   FeatureFilterConfig filter{};

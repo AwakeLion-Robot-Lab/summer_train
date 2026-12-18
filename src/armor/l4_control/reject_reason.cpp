@@ -31,6 +31,8 @@ std::string toString(RejectReason reason)
       return "mpc_aim_outside_plate";
     case RejectReason::HeightUncertain:
       return "height_uncertain";
+    case RejectReason::PlateHitMiss:
+      return "plate_hit_miss";
     case RejectReason::NonFinite:
       return "non_finite";
     default:

@@ -57,10 +57,16 @@ private:
     const SelectionRequest& request,
     TimePoint selection_time,
     const PlannerConfig& config);
+  [[nodiscard]] SelectionResult selectCenterTarget(
+    const ArmorCandidate& candidate,
+    bool observation_fresh,
+    TimePoint selection_time,
+    const PlannerConfig& config);
 
   PlannerConfig config_; // 当前 Planner 使用的模型和收敛参数
   ArmorTrackingState tracking_state_;
   InPlateAimState aim_state_;
+  bool center_aim_engaged_{false};
   std::optional<L3Estimation::TargetState> last_target_;
   std::optional<TimePoint> last_observation_timestamp_;
   int target_lost_frames_{0};

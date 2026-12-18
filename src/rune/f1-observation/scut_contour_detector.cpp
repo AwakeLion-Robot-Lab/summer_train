@@ -652,10 +652,17 @@ std::optional<RuneGroup> ScutContourDetector::detectAtThreshold(
   const cv::Rect image_bounds({0, 0}, image_size);
   DetectorDiagnostics d;
   d.contour_passes = 1;
-  cv::Mat binary, mask, arm_mask, arrow_mask;
+  cv::Mat binary, mask, hub_mask, arm_mask, arrow_mask;
   cv::threshold(difference, binary, threshold, 255, cv::THRESH_BINARY);
   if (closing_kernel.empty()) mask=binary;
   else cv::morphologyEx(binary,mask,cv::MORPH_CLOSE,closing_kernel);
+  // 实心 R 标使用较小的闭运算核独立提取，避免大核闭运算膨胀外框拉低 rect_fill 或与灯臂粘连。
+  if (config_.close_kernel > 3) {
+    const auto hub_kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, {3, 3});
+    cv::morphologyEx(binary, hub_mask, cv::MORPH_CLOSE, hub_kernel);
+  } else {
+    hub_mask = mask;
+  }
   // Keep target/R segmentation unchanged. Lamp components get a separate
   // relative-color mask so bright, nearly white reflections do not enlarge
   // the arrow-chain envelope or masquerade as sparse active fan strips.
@@ -717,7 +724,9 @@ std::optional<RuneGroup> ScutContourDetector::detectAtThreshold(
     for (const auto& point : contours[index])
       ellipse_residual += std::abs(cv::norm(normalized(ellipse, cv::Point2f(point) - ellipse.center)) - 1);
     ellipse_residual /= contours[index].size();
-    bool inactive = holes >= 4 && gaps >= 1 && gaps <= 4;
+    // 点阵外环偶发单处断口时，3 个合规暗缺口且高椭圆度仍可进入后续极坐标与几何验证。
+    bool inactive = (holes >= 4 && gaps >= 1 && gaps <= 4) ||
+                    (holes == 3 && gaps == 3 && fill >= 0.85);
     const bool active = holes > 0 && (concentric || hole_area / area <= 0.30);
     if (area >= config_.min_target_area && major / minor <= config_.max_target_axis_ratio &&
         fill >= config_.min_ellipse_fill && fill <= 1.2 &&
@@ -733,17 +742,66 @@ std::optional<RuneGroup> ScutContourDetector::detectAtThreshold(
         continue;
       }
     }
-    const double perimeter = cv::arcLength(contours[index], true);
-    std::vector<cv::Point> hull; cv::convexHull(contours[index], hull);
-    const double hull_area = cv::contourArea(hull);
-    const double rect_fill = area / std::max(1.0F, cv::minAreaRect(contours[index]).size.area());
-    if (area >= config_.min_center_area && area <= config_.max_center_area && major / minor <= 2.5 &&
-        !clipped && rect_fill >= config_.min_center_rect_fill &&
-        hole_area / area <= 0.5 && hull_area > 0 && area / hull_area >= 0.3 &&
-        perimeter > 0 && 4 * CV_PI * area / (perimeter * perimeter) >= 0.1) {
-      auto center = f;
-      center.center = {float(moments.m10 / moments.m00), float(moments.m01 / moments.m00)};
-      hubs.push_back(center);
+    if (config_.close_kernel <= 3) {
+      const double perimeter = cv::arcLength(contours[index], true);
+      std::vector<cv::Point> hull; cv::convexHull(contours[index], hull);
+      const double hull_area = cv::contourArea(hull);
+      const double rect_fill = area / std::max(1.0F, cv::minAreaRect(contours[index]).size.area());
+      if (area >= config_.min_center_area && area <= config_.max_center_area && major / minor <= 2.5 &&
+          !clipped && rect_fill >= config_.min_center_rect_fill &&
+          hole_area / area <= 0.5 && hull_area > 0 && area / hull_area >= 0.3 &&
+          perimeter > 0 && 4 * CV_PI * area / (perimeter * perimeter) >= 0.1) {
+        auto center = f;
+        center.center = {float(moments.m10 / moments.m00), float(moments.m01 / moments.m00)};
+        hubs.push_back(center);
+      }
+    }
+  }
+  std::vector<std::vector<cv::Point>> hub_contours;
+  if (config_.close_kernel > 3) {
+    std::vector<cv::Vec4i> hub_hierarchy;
+    cv::findContours(hub_mask, hub_contours, hub_hierarchy, cv::RETR_TREE, cv::CHAIN_APPROX_NONE);
+    std::vector<std::pair<double, int>> hub_roots;
+    for (std::size_t i = 0; i < hub_contours.size(); ++i) {
+      if (hub_hierarchy[i][3] < 0 && hub_contours[i].size() >= 6) {
+        const double area = cv::contourArea(hub_contours[i]);
+        if (area >= config_.min_center_area && area <= config_.max_center_area)
+          hub_roots.emplace_back(area, int(i));
+      }
+    }
+    std::stable_sort(hub_roots.begin(), hub_roots.end(), [](auto a, auto b) { return a.first > b.first; });
+    if (hub_roots.size() > std::size_t(config_.max_features)) hub_roots.resize(config_.max_features);
+    for (const auto& [area, index] : hub_roots) {
+      const auto& c = hub_contours[index];
+      const auto bounds = cv::boundingRect(c);
+      if (touchesEdge(bounds, image_bounds)) continue;
+      const auto ellipse = cv::fitEllipse(c);
+      const double minor = std::min(ellipse.size.width, ellipse.size.height);
+      const double major = std::max(ellipse.size.width, ellipse.size.height);
+      if (!inImage(ellipse.center, image_size) || !std::isfinite(major) || minor < 2 || major / minor > 2.5)
+        continue;
+      const auto moments = cv::moments(c);
+      if (moments.m00 <= 0) continue;
+      const cv::Point2f centroid(float(moments.m10 / moments.m00), float(moments.m01 / moments.m00));
+      if (!inImage(centroid, image_size)) continue;
+      const bool inside_target = std::any_of(targets.begin(), targets.end(), [&](const Target& t) {
+        return cv::norm(normalized(t.feature.ellipse, centroid - t.feature.center)) < 1.0;
+      });
+      if (inside_target) continue;
+      double hole_area = 0;
+      for (int child = hub_hierarchy[index][2]; child >= 0; child = hub_hierarchy[child][0]) {
+        const double a = cv::contourArea(hub_contours[child]);
+        if (a >= 5) hole_area += a;
+      }
+      const double perimeter = cv::arcLength(c, true);
+      std::vector<cv::Point> hull; cv::convexHull(c, hull);
+      const double hull_area = cv::contourArea(hull);
+      const double rect_fill = area / std::max(1.0F, cv::minAreaRect(c).size.area());
+      if (rect_fill >= config_.min_center_rect_fill &&
+          hole_area / area <= 0.5 && hull_area > 0 && area / hull_area >= 0.3 &&
+          perimeter > 0 && 4 * CV_PI * area / (perimeter * perimeter) >= 0.1) {
+        hubs.push_back({index, area, centroid, ellipse});
+      }
     }
   }
   std::vector<std::vector<cv::Point>> arm_contours;
@@ -803,10 +861,11 @@ std::optional<RuneGroup> ScutContourDetector::detectAtThreshold(
   if (recover_center && best.empty() && targets.size()>=2) {
     for (const auto& hub : inferCenters(targets,features,config_,image_size)) score_center(hub);
   }
+  const auto& hub_contour_source = config_.close_kernel > 3 ? hub_contours : contours;
   std::vector<RuneBladeFeature> lamps_without_rings;
   if (follow_only_ && mode==Mode::Big) {
     const auto match_lamps=[&](const Feature& hub) {
-      return matchLampsWithoutRings(hub,best,features,contours[hub.index],arm_contours,image_size);
+      return matchLampsWithoutRings(hub,best,features,hub_contour_source[hub.index],arm_contours,image_size);
     };
     if (!best.empty() && best_hub && best_hub->index>=0) {
       lamps_without_rings=match_lamps(*best_hub);
@@ -830,7 +889,7 @@ std::optional<RuneGroup> ScutContourDetector::detectAtThreshold(
   }
   const auto& hub = best_hub.value();
   RuneGroup group{color,{hub.center,{}},{}};
-  if (hub.index>=0) group.center.contour = std::move(contours[hub.index]);
+  if (hub.index>=0) group.center.contour = hub_contour_source[hub.index];
   group.blades.reserve(best.size()+lamps_without_rings.size());
   for (const auto& match : best) {
     const auto& target = *match.target;

@@ -408,8 +408,10 @@ int main(int argc, char* argv[])
     require(tracker.ready(), "Tracker 拒绝了该标定");
     L3Estimation::PnpSolver solver(calibration, armor_config);
     require(solver.ready(), "诊断用 PnpSolver 拒绝了该标定");
-    const auto planner_tuning =
+    auto planner_tuning =
       L4Planning::loadPlannerTuning("config/planner_config.yaml");
+    auto fire_config = runtime_config.fire;
+    runtime::applyHeavyModeOverrides(runtime_config, planner_tuning, fire_config);
     L4Planning::Planner planner(planner_tuning.planner);
     L4Planning::PlannerContext planner_context;
     planner_context.config = planner_tuning.planner;

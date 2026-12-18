@@ -147,7 +147,8 @@ AimPlan applyTinyMpc(
   const L3Estimation::TargetState& target,
   const L1Sensor::RobotState& robot_state,
   const Eigen::Isometry3d& T_barrel_world,
-  const PlannerConfig& config)
+  const PlannerConfig& config,
+  const PlannerContext* source_context)
 {
   AimPlan result = direct_plan;
   result.using_MPC = false;
@@ -157,7 +158,7 @@ AimPlan applyTinyMpc(
   }
 
   TinyMpcReference reference = buildTinyMpcReference(
-    direct_plan, target, robot_state, T_barrel_world, config);
+    direct_plan, target, robot_state, T_barrel_world, config, source_context);
   if (!reference.valid
       || reference.horizon < 2
       || reference.horizon > kTinyMpcHorizon

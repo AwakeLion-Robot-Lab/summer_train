@@ -20,6 +20,9 @@ struct SerialConfig {
   bool packet_loss_check_enable = true;
   // 图像到手后等待其后一包姿态到齐的最长时间；随后才能做前后插值。
   int pose_wait_ms = 20;
+  // 下位机 IMU 滤波与串口打包传输导致的姿态时间戳回退量（ms，>= 0）。
+  // 正值将收包时间戳向过去回退，使 gimbalPoseAt() 查到的姿态对齐相机物理曝光中点。
+  double imu_delay_ms = 0.0;
 
   // 电控固件支持后才能启用；默认保持现场使用的角度帧格式。
   bool command_feedforward = false;

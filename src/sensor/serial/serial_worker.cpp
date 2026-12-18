@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <numbers>
 #include <thread>
@@ -96,7 +97,8 @@ void SerialWorker::updateCommand(const SerialCommand &command, bool single_shoot
     std::lock_guard<std::mutex> lock(command_mutex_);
     latest_command_ = command;
     constexpr double kDegToRad = std::numbers::pi / 180.0;
-    latest_command_.yaw += config_.command_yaw_offset_deg * kDegToRad;
+    latest_command_.yaw = L6Telemetry::limit_rad(
+        latest_command_.yaw + config_.command_yaw_offset_deg * kDegToRad);
     latest_command_.pitch += config_.command_pitch_offset_deg * kDegToRad;
     last_command_update_ = std::chrono::steady_clock::now();
     has_command_ = true;
@@ -173,6 +175,11 @@ void SerialWorker::rxLoop() {
   const auto reconnect_interval =
       std::chrono::milliseconds(std::max(config_.reconnect_interval_ms, 1));
   const auto rx_buffer_size = std::max<std::size_t>(config_.rx_buffer_size, 1);
+  const auto imu_delay = std::chrono::microseconds(static_cast<long long>(
+      std::llround((std::isfinite(config_.imu_delay_ms) && config_.imu_delay_ms > 0.0
+                        ? config_.imu_delay_ms
+                        : 0.0) *
+                   1000.0)));
   std::vector<std::uint8_t> buffer(rx_buffer_size);
 
   while (running_.load()) {
@@ -186,14 +193,22 @@ void SerialWorker::rxLoop() {
       continue;
     }
 
-    const auto states = protocol_.feed(
+    auto states = protocol_.feed(
         std::span<const std::uint8_t>{buffer.data(), bytes_read});
     if (states.empty()) {
       continue;
     }
 
+    if (imu_delay > std::chrono::microseconds::zero()) {
+      for (auto &state : states) {
+        state.timestamp -= imu_delay;
+      }
+    }
+
     received_state_count_.fetch_add(states.size());
 
+    std::vector<TimedGimbalPose> accepted_poses;
+    accepted_poses.reserve(states.size());
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       for (const auto &state : states) {
@@ -206,6 +221,10 @@ void SerialWorker::rxLoop() {
 
         latest_state_ = state;
         gimbal_history_.push_back(state);
+        accepted_poses.push_back(TimedGimbalPose{
+            toBarrelPose(L6Telemetry::rpyToQuaternion(
+                state.rpy.roll, state.rpy.pitch, state.rpy.yaw)),
+            state.timestamp});
 
         while (gimbal_history_.size() > max_gimbal_history_size_) {
           gimbal_history_.pop_front();
@@ -213,6 +232,19 @@ void SerialWorker::rxLoop() {
       }
     }
     pose_cv_.notify_all();
+
+    if (!accepted_poses.empty()) {
+      GimbalPoseCallback callback;
+      {
+        std::lock_guard<std::mutex> lock(pose_callback_mutex_);
+        callback = gimbal_pose_callback_;
+      }
+      if (callback) {
+        for (const auto &pose : accepted_poses) {
+          callback(pose.rotation, pose.timestamp);
+        }
+      }
+    }
   }
 }
 
@@ -370,6 +402,18 @@ bool SerialWorker::waitPoseUntil(
                gimbal_history_.back().timestamp > timestamp);
       });
   return !gimbal_history_.empty() && gimbal_history_.back().timestamp > timestamp;
+}
+
+void SerialWorker::setGimbalPoseCallback(GimbalPoseCallback callback) {
+  std::lock_guard<std::mutex> lock(pose_callback_mutex_);
+  gimbal_pose_callback_ = std::move(callback);
+}
+
+bool SerialWorker::hasPoseCovering(
+    std::chrono::steady_clock::time_point timestamp) const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return !gimbal_history_.empty() &&
+         gimbal_history_.back().timestamp >= timestamp;
 }
 
 // 按时间戳查询云台姿态；找到前后两帧 RPY 后再转四元数并 slerp。

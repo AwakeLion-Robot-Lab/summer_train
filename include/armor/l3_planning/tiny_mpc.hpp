@@ -43,6 +43,9 @@ struct TinyMpcReference {
   // 默认保持 100 点居中窗口与开环首端，兼容 Rune 等既有调用方。
   std::size_t horizon{kTinyMpcHorizon};
   std::size_t control_index{kTinyMpcControlIndex};
+  // 当参考网格对齐到全局 10 ms 整刻（消除 135 fps 等非整数帧率下的换板网格拍频回勾）时，
+  // 记录控制时刻相对 control_index 采样刻的子步偏移 [0, 0.01 s)，由 makeTinyMpcSamples 用精确 ZOH 运动学连续求值。
+  double control_substep_seconds{0.0};
   bool use_initial_state{false};
   Eigen::Vector2d initial_yaw_state{Eigen::Vector2d::Zero()};
   Eigen::Vector2d initial_pitch_state{Eigen::Vector2d::Zero()};
@@ -118,6 +121,8 @@ struct TinyMpcPlateWarmStart {
   const L1Sensor::RobotState& robot_state,
   const Eigen::Isometry3d& T_barrel_world, const PlannerConfig& config);
 
+struct PlannerContext;
+
 // 生成以 direct_plan.fire_time 为中心的 100 点发射参考；每点独立迭代命中。
 // 未来离开固定选板窗口时预测接替板，由 MPC 平滑跨越板间间隙。
 [[nodiscard]] TinyMpcReference buildTinyMpcReference(
@@ -125,7 +130,8 @@ struct TinyMpcPlateWarmStart {
   const L3Estimation::TargetState& target,
   const L1Sensor::RobotState& robot_state,
   const Eigen::Isometry3d& T_barrel_world,
-  const PlannerConfig& config);
+  const PlannerConfig& config,
+  const PlannerContext* source_context = nullptr);
 
 // 求解单轴有限时域二次规划。返回轨迹始终同时满足离散动力学和
 // 加速度边界；valid 还要求 ADMM 达到配置残差阈值。
@@ -151,6 +157,7 @@ struct TinyMpcPlateWarmStart {
   const L3Estimation::TargetState& target,
   const L1Sensor::RobotState& robot_state,
   const Eigen::Isometry3d& T_barrel_world,
-  const PlannerConfig& config);
+  const PlannerConfig& config,
+  const PlannerContext* source_context = nullptr);
 
 }  // namespace L4Planning

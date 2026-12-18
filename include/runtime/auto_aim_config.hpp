@@ -6,9 +6,11 @@
 #include "l1_perception/inference/inference_backend.hpp"
 #include "l2_estimation/armor/eskf_tracker.hpp"
 #include "l2_estimation/armor/types.hpp"
+#include "l3_planning/planner_config.hpp"
 #include "l4_control/fire_decision.hpp"
 #include "runtime/rune_runtime.hpp"
 
+#include <Eigen/Core>
 #include <filesystem>
 #include <numbers>
 #include <optional>
@@ -16,16 +18,65 @@
 
 namespace runtime {
 
-enum class AimMode { Armor = 1, SmallRune = 2, BigRune = 3 };
+enum class AimMode { Armor = 1, SmallRune = 2, BigRune = 3, HeavyArmor = 4 };
+
+[[nodiscard]] constexpr bool isArmorMode(AimMode mode) noexcept {
+  return mode == AimMode::Armor || mode == AimMode::HeavyArmor;
+}
 
 [[nodiscard]] constexpr L1Sensor::WorkMode workMode(AimMode mode) {
   switch (mode) {
-  case AimMode::Armor: return L1Sensor::WorkMode::AutoAim;
+  case AimMode::Armor:
+  case AimMode::HeavyArmor:
+    return L1Sensor::WorkMode::AutoAim;
   case AimMode::SmallRune: return L1Sensor::WorkMode::SmallBuff;
   case AimMode::BigRune: return L1Sensor::WorkMode::BigBuff;
   }
   return L1Sensor::WorkMode::Idle;
 }
+
+// 重装模式（mode: 4，42mm / 45g 大弹丸 + 高速锁车心等板 / 低速与静止跟板）专用覆写配置。
+struct HeavyArmorConfig {
+  L4Planning::CenterAimConfig center_aim{
+    .enable = true,
+    .enter_spin_rps = 0.15,
+    .exit_spin_rps = 0.12,
+    .max_center_angle_deg = 12.0,
+    .use_ballistic_plate_hit_gate = true,
+    .settle_yaw_deg = 1.5,
+    .settle_pitch_deg = 1.5,
+    .lock_stable_frames = 2,
+  };
+
+  double bullet_diameter_m{0.042};
+  double quadratic_drag_coefficient_per_m{0.00886};
+  std::optional<double> linear_drag_coefficient_per_s;
+  std::optional<bool> enable_air_resistance;
+  double default_bullet_speed_mps{16.0};
+  double min_bullet_speed_mps{10.0};
+  double max_bullet_speed_mps{20.0};
+  double speed_outlier_jump_mps{2.0};
+  int speed_filter_window{3};
+  std::optional<Eigen::Vector3d> muzzle_offset_barrel_m;
+
+  double high_speed_fire_delay_s{0.080};
+  double low_speed_fire_delay_s{0.080};
+  std::optional<double> decision_speed_rad_s;
+
+  bool mpc_enable{false};
+  int mpc_max_iterations{50};
+  double yaw_min_acceleration_rad_s2{-25.0};
+  double yaw_max_acceleration_rad_s2{25.0};
+  double pitch_min_acceleration_rad_s2{-40.0};
+  double pitch_max_acceleration_rad_s2{40.0};
+
+  bool stop_fire_on_temp_lost{true};
+  bool stop_fire_on_aim_error{true};
+  double hit_margin_ratio{0.85};
+  double bullet_radius_margin_scale{1.0};
+  double min_yaw_tolerance{1.0 * std::numbers::pi / 180.0};
+  double min_pitch_tolerance{1.0 * std::numbers::pi / 180.0};
+};
 
 // 调试叠加层。实机默认全关：cv::imshow 在 1440x1080 上要几毫秒，直接计入
 // image_to_plan；而且比赛用的 NUC 上根本没有显示器，无条件 namedWindow 会抛。
@@ -60,6 +111,7 @@ struct DecoderThresholds {
 
 struct AutoAimConfig {
   AimMode mode{AimMode::Armor};
+  HeavyArmorConfig heavy;
   RuneRuntimeConfig rune;
   // 整板检测模型，输出契约由 decoder 的 layout 指定。
   std::filesystem::path model_path{"model/armor_model/yolov5.xml"};
@@ -97,6 +149,13 @@ struct AutoAimConfig {
 
 // 缺失字段保留各层的安全默认值；特别是 shoot_enable 默认为 false。
 [[nodiscard]] AutoAimConfig loadAutoAimConfig(const std::string& path);
+
+// mode == HeavyArmor 时将 heavy 节的差异参数覆写到 planner_tuning 与 fire_config 并重新校验。
+// 其他模式保持原样不做修改。
+void applyHeavyModeOverrides(
+  const AutoAimConfig& auto_aim_config,
+  L4Planning::PlannerTuning& planner_tuning,
+  L5Control::FireConfig& fire_config);
 
 // 把写了的阈值盖到 decoder 上。越界的值（不在 [0, 1]）丢掉、保留预设的。
 void applyThresholds(

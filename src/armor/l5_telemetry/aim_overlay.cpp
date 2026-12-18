@@ -132,6 +132,14 @@ void drawAimOverlay(
         }
       }
     }
+    if (input.plan.center_aim_active && input.plan.vehicle_center_world.allFinite()) {
+      if (const auto center_px = projectWorldPoint(
+            input.plan.vehicle_center_world, calibration, *input.q_world_barrel)) {
+        const cv::Point pt = toPixel(*center_px);
+        cv::circle(image, pt, 5, {0, 0, 0}, 2, cv::LINE_AA);
+        cv::circle(image, pt, 5, {255, 255, 255}, 1, cv::LINE_AA);
+      }
+    }
     if (const auto aim_px = projectWorldPoint(
           input.plan.aim_point_world, calibration, *input.q_world_barrel)) {
       const cv::Point pt = toPixel(*aim_px);
@@ -156,7 +164,13 @@ void drawAimOverlay(
 
   // 第一行展开 L3/L4 状态和全部开火拒绝原因，避免“+N”
   // 把真正的第二个门控隐藏掉。
-  std::string status = trackStateName(input.track_state);
+  std::string status;
+  if (input.plan.center_aim_active) {
+    status = "[HEAVY-CENTER] ";
+  } else if (input.plan.bullet_diameter > 0.0) {
+    status = "[HEAVY-FOLLOW] ";
+  }
+  status += trackStateName(input.track_state);
   status += " | l4:";
   status += trackingPhaseName(input.plan.tracked_phase);
   status += input.plan.fire_permitted ? "/fire-ready" : "/track-only";

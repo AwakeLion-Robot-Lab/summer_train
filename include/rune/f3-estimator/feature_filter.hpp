@@ -8,12 +8,12 @@ struct FeatureFilterConfig {
   double center_process_variance_m2_s{0.0025};
   double normal_process_variance_rad2_s{0.0025};
   double angular_acceleration_variance{4.0};
-  double max_gap_s{0.25};
+  double max_gap_s{0.35};
   double max_center_jump_m{0.3};
   double max_normal_jump_rad{0.45};
-  double max_speed_rad_s{6.0};
-  int big_sector_hold_ms{150};
-  int big_sector_confirmation_ms{75};
+  double max_speed_rad_s{3.5};
+  int big_sector_hold_ms{260};
+  int big_sector_confirmation_ms{45};
 };
 
 class FeatureFilter {

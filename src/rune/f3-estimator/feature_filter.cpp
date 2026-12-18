@@ -5,6 +5,7 @@
 
 #include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
+#include <Eigen/LU>
 #include <opencv2/calib3d.hpp>
 #include <algorithm>
 #include <array>
@@ -90,13 +91,18 @@ struct Projection {
   std::array<bool,6> visible{};
 };
 Projection project(const Vector& x,const Eigen::Vector3d& up,double radius,
+                   double center_r_z_offset,
                    const Eigen::Isometry3d& camera_tracking,const Frame& frame) {
   Projection result;
-  if ((up-normal(x)*normal(x).dot(up)).norm()<1e-3) return result;
+  const auto n=normal(x);
+  if ((up-n*n.dot(up)).norm()<1e-3) return result;
+  const Eigen::Vector3d n_cam=camera_tracking.linear()*n;
+  const Eigen::Vector3d n_away=n_cam.z()>=0.0 ? n : -n;
   std::vector<cv::Point3d> points;
   for (int j=0;j<6;++j) {
     Eigen::Vector3d p=x.head<3>();
-    if (j) p+=radius*radial(x,up,j-1);
+    if (j==0) p-=center_r_z_offset*n_away;
+    else p+=radius*radial(x,up,j-1);
     p=camera_tracking*p;
     result.visible[j]=p.allFinite() && p.z()>0.1;
     points.emplace_back(p.x(),p.y(),p.z());
@@ -111,7 +117,8 @@ Projection project(const Vector& x,const Eigen::Vector3d& up,double radius,
   return result;
 }
 std::array<Jacobian,6> jacobians(const Vector& x,const Eigen::Vector3d& up,
-    double radius,const Eigen::Isometry3d& camera_tracking,const Frame& frame) {
+    double radius,double center_r_z_offset,
+    const Eigen::Isometry3d& camera_tracking,const Frame& frame) {
   std::array<Jacobian,6> result;
   for (auto& h : result) h.setZero();
   // Differentiate the actual distorted projection, including OpenCV's supported
@@ -119,12 +126,35 @@ std::array<Jacobian,6> jacobians(const Vector& x,const Eigen::Vector3d& up,
   for (int k=0;k<6;++k) {
     const double step=1e-5;
     Vector a=x,b=x; a[k]+=step; b[k]-=step;
-    const auto pa=project(a,up,radius,camera_tracking,frame);
-    const auto pb=project(b,up,radius,camera_tracking,frame);
+    const auto pa=project(a,up,radius,center_r_z_offset,camera_tracking,frame);
+    const auto pb=project(b,up,radius,center_r_z_offset,camera_tracking,frame);
     for (int j=0;j<6;++j) if (pa.visible[j] && pb.visible[j])
       result[j].col(k)=(pa.pixels[j]-pb.pixels[j])/(2*step);
   }
   return result;
+}
+std::optional<cv::Matx33d> solveHomography4(
+    const std::array<Eigen::Vector2d, 4>& src,
+    const std::array<Eigen::Vector2d, 4>& dst) {
+  Eigen::Matrix<double, 8, 8> A;
+  Eigen::Matrix<double, 8, 1> b;
+  for (int i = 0; i < 4; ++i) {
+    const double u = src[i].x(), v = src[i].y();
+    const double x = dst[i].x(), y = dst[i].y();
+    A.row(2 * i)     << u, v, 1.0, 0.0, 0.0, 0.0, -u * x, -v * x;
+    b[2 * i]         = x;
+    A.row(2 * i + 1) << 0.0, 0.0, 0.0, u, v, 1.0, -u * y, -v * y;
+    b[2 * i + 1]     = y;
+  }
+  const Eigen::FullPivLU<Eigen::Matrix<double, 8, 8>> lu(A);
+  if (!lu.isInvertible()) return std::nullopt;
+  const Eigen::Matrix<double, 8, 1> h = lu.solve(b);
+  if (!h.allFinite()) return std::nullopt;
+  cv::Matx33d H(h[0], h[1], h[2],
+                h[3], h[4], h[5],
+                h[6], h[7], 1.0);
+  if (std::abs(cv::determinant(H)) < 1e-6) return std::nullopt;
+  return H;
 }
 struct Measurement {
   Eigen::Vector2d pixel;
@@ -250,7 +280,7 @@ void FeatureFilter::updateReobservedPhase(const Frame& frame) {
   const Eigen::Isometry3d camera_tracking=frame.T_barrel_camera->inverse()*tracking_barrel.inverse();
   Vector predicted=state_->x;
   predictPhase(predicted,dt);
-  const auto projection=project(predicted,up_,geometry_.radius_m,camera_tracking,frame);
+  const auto projection=project(predicted,up_,geometry_.radius_m,geometry_.center_r_z_offset_m,camera_tracking,frame);
 
   const ReobservedTargetRing* best=nullptr;
   Eigen::Vector2d innovation;
@@ -284,8 +314,8 @@ void FeatureFilter::updateReobservedPhase(const Frame& frame) {
   Vector before=predicted, after=predicted;
   before[5]-=step;
   after[5]+=step;
-  const auto a=project(before,up_,geometry_.radius_m,camera_tracking,frame);
-  const auto b=project(after,up_,geometry_.radius_m,camera_tracking,frame);
+  const auto a=project(before,up_,geometry_.radius_m,geometry_.center_r_z_offset_m,camera_tracking,frame);
+  const auto b=project(after,up_,geometry_.radius_m,geometry_.center_r_z_offset_m,camera_tracking,frame);
   if (!a.visible[slot] || !b.visible[slot]) return;
   const Eigen::Vector2d derivative=(b.pixels[slot]-a.pixels[slot])/(2*step);
   const double pixels_per_rad=derivative.norm();
@@ -346,7 +376,8 @@ std::vector<FeatureFilter::TargetPriorProjection> FeatureFilter::predictTargetPr
   Matrix predicted_cov = state_->covariance;
   predictCovariance(predicted_cov, dt, config_);
 
-  const auto hub_uv = projectModelPoint(predicted, up_, 0, {0.0, 0.0, 0.0}, camera_tracking, frame);
+  const auto hub_uv = projectModelPoint(
+      predicted, up_, 0, {0.0, 0.0, geometry_.center_r_z_offset_m}, camera_tracking, frame);
   if (!hub_uv) return priors;
   const double half_w = geometry_.armor_half_width_m;
   const double half_h = geometry_.armor_half_height_m;
@@ -355,31 +386,23 @@ std::vector<FeatureFilter::TargetPriorProjection> FeatureFilter::predictTargetPr
 
   priors.reserve(5);
   for (int sector = 0; sector < 5; ++sector) {
-    const Eigen::Vector3d v = radial(predicted, up_, sector);
-    const Eigen::Vector3d right = bladeRightAxis(predicted, up_, sector, camera_tracking);
-    const Eigen::Vector3d target_3d = predicted.head<3>() + radius * v;
-    const Eigen::Vector3d center_cam = camera_tracking * target_3d;
-    if (!center_cam.allFinite() || center_cam.z() <= 0.1) continue;
+    const auto center_uv = projectModelPoint(predicted, up_, sector, {0.0, radius, 0.0}, camera_tracking, frame);
+    const auto top_uv = projectModelPoint(predicted, up_, sector, {0.0, radius + half_h, 0.0}, camera_tracking, frame);
+    const auto bottom_uv = projectModelPoint(predicted, up_, sector, {0.0, radius - half_h, 0.0}, camera_tracking, frame);
+    const auto right_uv = projectModelPoint(predicted, up_, sector, {half_w, radius, 0.0}, camera_tracking, frame);
+    const auto left_uv = projectModelPoint(predicted, up_, sector, {-half_w, radius, 0.0}, camera_tracking, frame);
+    if (!center_uv || !top_uv || !bottom_uv || !right_uv || !left_uv) continue;
 
-    // 构造规范化靶面圆 (u, v) ∈ [-1, 1]^2 -> 像素的单应性矩阵 H。
-    const Eigen::Vector3d col_u = K * (camera_tracking.linear() * (half_w * right));
-    const Eigen::Vector3d col_v = K * (camera_tracking.linear() * (half_h * v));
-    const Eigen::Vector3d col_t = K * center_cam;
-    Eigen::Matrix3d H_eig;
-    H_eig.col(0) = col_u;
-    H_eig.col(1) = col_v;
-    H_eig.col(2) = col_t;
-    if (!H_eig.allFinite() || std::abs(H_eig.determinant()) < 1e-6) continue;
+    // 使用含畸变投影的 4 个规范化外环点构造靶面到像素的单应性矩阵 H，避免镜头畸变带来径向偏移。
+    const auto H_dist = solveHomography4(
+        {Eigen::Vector2d(1.0, 0.0), Eigen::Vector2d(-1.0, 0.0),
+         Eigen::Vector2d(0.0, 1.0), Eigen::Vector2d(0.0, -1.0)},
+        {*right_uv, *left_uv, *top_uv, *bottom_uv});
+    if (!H_dist) continue;
 
     TargetPriorProjection prior;
     prior.sector = sector;
-    for (int r = 0; r < 3; ++r)
-      for (int c = 0; c < 3; ++c) prior.homography_target_to_image(r, c) = H_eig(r, c);
-
-    const auto center_uv = projectModelPoint(predicted, up_, sector, {0.0, radius, 0.0}, camera_tracking, frame);
-    const auto top_uv = projectModelPoint(predicted, up_, sector, {0.0, radius + half_h, 0.0}, camera_tracking, frame);
-    const auto right_uv = projectModelPoint(predicted, up_, sector, {half_w, radius, 0.0}, camera_tracking, frame);
-    if (!center_uv || !top_uv || !right_uv) continue;
+    prior.homography_target_to_image = *H_dist;
 
     prior.center_pixel = cv::Point2f(float(center_uv->x()), float(center_uv->y()));
     prior.hub_pixel = cv::Point2f(float(hub_uv->x()), float(hub_uv->y()));
@@ -527,8 +550,8 @@ std::optional<Pose> FeatureFilter::update(const Pose& seed,
     std::optional<Linearization> linearization;
     const auto linearize = [&](const Vector& x) -> const Linearization& {
       if (!linearization) linearization.emplace(Linearization{
-          project(x,up,geometry_.radius_m,camera_tracking,frame),
-          jacobians(x,up,geometry_.radius_m,camera_tracking,frame)});
+          project(x,up,geometry_.radius_m,geometry_.center_r_z_offset_m,camera_tracking,frame),
+          jacobians(x,up,geometry_.radius_m,geometry_.center_r_z_offset_m,camera_tracking,frame)});
       return *linearization;
     };
     const double dt=std::chrono::duration<double>(frame.captured_at-previous_time_).count();
@@ -543,6 +566,8 @@ std::optional<Pose> FeatureFilter::update(const Pose& seed,
       // Real image discontinuities and missing support still reinitialize it.
       Vector predicted=state_->x;
       predictPhase(predicted,dt);
+      Matrix predicted_cov=state_->covariance;
+      predictCovariance(predicted_cov,dt,config_);
       const auto& [pixels, hs] = linearize(predicted);
       bool hub_support=false,target_support=false;
       for (const auto& measurement : measured) {
@@ -550,7 +575,7 @@ std::optional<Pose> FeatureFilter::update(const Pose& seed,
           if (!pixels.visible[j] || measurement.icon!=(j==0) ||
               (!measurement.icon && !measurement.inactive)) continue;
           const Eigen::Vector2d innovation=measurement.pixel-pixels.pixels[j];
-          const Eigen::Matrix2d s=hs[j]*state_->covariance*hs[j].transpose()+
+          const Eigen::Matrix2d s=hs[j]*predicted_cov*hs[j].transpose()+
               config_.observation_variance_px2*Eigen::Matrix2d::Identity();
           const Eigen::LDLT<Eigen::Matrix2d> ldlt(s);
           if (ldlt.info()!=Eigen::Success || !ldlt.isPositive()) continue;
@@ -676,8 +701,14 @@ std::optional<Pose> FeatureFilter::update(const Pose& seed,
         if (!kpts.image_contours || kpts.target_ring_status == TargetRingStatus::Rejected) continue;
         const auto& contours = *kpts.image_contours;
         int valid_count = 0;
+        int opposite_pairs = 0;
         for (std::size_t k = 0; k < 8; ++k) valid_count += (contours.gap_points[k] && gap_anchors[k]);
-        if (valid_count == 0) continue;
+        for (std::size_t k = 0; k < 4; ++k) {
+          opposite_pairs += (contours.gap_points[k] && gap_anchors[k] &&
+                             contours.gap_points[k + 4] && gap_anchors[k + 4]);
+        }
+        // 仅在靶面关键点足够完整且对径对称时才紧耦合送入 EKF，避免单边缺口丢失造成相位/法向拉偏。
+        if (valid_count < 6 || opposite_pairs < 3) continue;
         const double correlation_scale = std::max(2.5, double(valid_count));
         for (std::size_t k = 0; k < 8; ++k) {
           if (!contours.gap_points[k] || !gap_anchors[k]) continue;
@@ -722,12 +753,16 @@ std::optional<Pose> FeatureFilter::update(const Pose& seed,
     }
     if (confirm_sector) {
       const auto now=frame.captured_at;
+      bool waiting_confirmation=false;
       if (target_sector_>=0 && selected!=target_sector_ && selected>=0 && unambiguous[selected]) {
         if (pending_sector_!=selected) {
           pending_sector_=selected;
           pending_since_=now;
         }
-        if (now-pending_since_<std::chrono::milliseconds(config_.big_sector_confirmation_ms)) selected=-1;
+        if (now-pending_since_<std::chrono::milliseconds(config_.big_sector_confirmation_ms)) {
+          waiting_confirmation=true;
+          selected=-1;
+        }
       } else {
         noteObservationGap();
         if (selected>=0 && !unambiguous[selected]) selected=-1;
@@ -737,6 +772,9 @@ std::optional<Pose> FeatureFilter::update(const Pose& seed,
         noteObservationGap();
       } else if (target_sector_>=0 && target_seen_at_!=TimePoint{} &&
                  now-target_seen_at_<=std::chrono::milliseconds(config_.big_sector_hold_ms)) {
+        selected=target_sector_;
+      } else if (waiting_confirmation && target_sector_>=0 && !output.feature_matches.empty()) {
+        // 等待新扇区确认期间保持 EKF 状态连续与原扇区身份，不回滚为 PoseFailed 中断运动拟合。
         selected=target_sector_;
       }
     }

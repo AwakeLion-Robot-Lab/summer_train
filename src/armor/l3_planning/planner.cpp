@@ -7,6 +7,7 @@
 #include "l3_planning/planner_validation.hpp"
 #include "l3_planning/tiny_mpc.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <numbers>
@@ -44,6 +45,7 @@ void Planner::resetTracking() noexcept
 {
   tracking_state_ = {};
   aim_state_ = {};
+  center_aim_engaged_ = false;
   last_target_.reset();
   last_observation_timestamp_.reset();
   target_lost_frames_ = 0;
@@ -89,6 +91,7 @@ AimPlan Planner::plan(
         && tracking_state_.robot_id != target->robot_id) {
       tracking_state_ = {};
       aim_state_ = {};
+      center_aim_engaged_ = false;
     }
     last_target_ = *target;
     last_observation_timestamp_ = target->timestamp;
@@ -123,26 +126,94 @@ AimPlan Planner::plan(
     latency.delay.camera_timestamp,
     latency.delay.total());
 
-  auto candidates = generateArmorCandidates(
-    target_state,
-    robot_state,
-    context,
-    fire_time,
-    aim_state_);
-  if (!candidates.has_value()) {
-    return plan;
-  }
-
-  SelectionRequest selection_request;
-  selection_request.candidates = std::move(*candidates);
-  selection_request.preferred_armor_id = tracking_state_.current_armor_id;
-  selection_request.observation_fresh = observation_fresh;
   const TimePoint selection_time =
     context.planning_time != TimePoint{}
       ? context.planning_time
       : robot_state.timestamp;
-  const SelectionResult selection =
-    selectArmor(selection_request, selection_time, config);
+
+  // 按目标自身旋转转速（r/s）带滞回决定本帧采用“锁车心等板”还是“主动追踪装甲板”。
+  // 使用目标自转角速度 |yaw_rate| 而非相对视线角速度，避免高速纯平移的不旋转车辆误切锁心。
+  const bool prev_center_aim_engaged = center_aim_engaged_;
+  if (!config.center_aim.enable) {
+    center_aim_engaged_ = false;
+  } else {
+    constexpr double kTwoPi = 2.0 * std::numbers::pi;
+    const double spin_rps = std::abs(target_state.yaw_rate) / kTwoPi;
+    if (config.center_aim.enter_spin_rps <= 0.0) {
+      center_aim_engaged_ = true;
+    } else if (center_aim_engaged_) {
+      if (spin_rps < config.center_aim.exit_spin_rps) {
+        center_aim_engaged_ = false;
+      }
+    } else if (spin_rps >= config.center_aim.enter_spin_rps) {
+      center_aim_engaged_ = true;
+    }
+  }
+  if (center_aim_engaged_ != prev_center_aim_engaged) {
+    const int current_robot_id = tracking_state_.robot_id;
+    tracking_state_ = {};
+    tracking_state_.robot_id = current_robot_id;
+    aim_state_ = {};
+  }
+
+  SelectionResult selection;
+  double feedforward_yaw_rate = 0.0;
+  double feedforward_pitch_rate = 0.0;
+  Eigen::Vector3d vehicle_center_world = target_state.center;
+  if (center_aim_engaged_) {
+    auto center_result = generateCenterAimCandidate(
+      target_state, robot_state, context, fire_time);
+    if (!center_result.has_value()) {
+      return plan;
+    }
+    vehicle_center_world = center_result->vehicle_center_world;
+    feedforward_yaw_rate = center_result->yaw_rate;
+    feedforward_pitch_rate = center_result->pitch_rate;
+    selection = selectCenterTarget(
+      center_result->candidate, observation_fresh, selection_time, config);
+  } else {
+    auto candidates = generateArmorCandidates(
+      target_state,
+      robot_state,
+      context,
+      fire_time,
+      aim_state_);
+    if (!candidates.has_value()) {
+      return plan;
+    }
+
+    SelectionRequest selection_request;
+    selection_request.candidates = std::move(*candidates);
+    selection_request.preferred_armor_id = tracking_state_.current_armor_id;
+    selection_request.observation_fresh = observation_fresh;
+    selection = selectArmor(selection_request, selection_time, config);
+    if (config.center_aim.enable && selection.valid && selection.selected.has_value()
+        && selection.selected->armor.velocity_world.allFinite()) {
+      const auto& sel = *selection.selected;
+      const double pred_dt = std::chrono::duration<double>(
+        sel.impact_time - target_state.timestamp).count();
+      if (std::isfinite(pred_dt)) {
+        vehicle_center_world = target_state.center + target_state.velocity * pred_dt;
+      }
+      BallisticRequest req;
+      req.target_position_barrel =
+        sel.aim.position_world + context.T_barrel_world.translation();
+      req.bullet_speed = robot_state.bullet_speed;
+      req.gravity = config.gravity;
+      req.enable_air_resistance = config.enable_air_resistance;
+      req.linear_drag_coefficient = config.linear_drag_coefficient;
+      req.quadratic_drag_coefficient = config.quadratic_drag_coefficient;
+      req.muzzle_offset_barrel = config.muzzle_offset_barrel;
+      const auto jac = BallisticSolver{}.positionJacobian(req, sel.ballistic);
+      if (jac.valid) {
+        const Eigen::Vector2d rates = jac.angles_position * sel.armor.velocity_world;
+        if (rates.allFinite()) {
+          feedforward_yaw_rate = rates[0];
+          feedforward_pitch_rate = rates[1];
+        }
+      }
+    }
+  }
   plan.tracked_phase = selection.phase;
   if (selection.phase == ArmorTrackingPhase::Unlocked) {
     plan.tracked = false;
@@ -160,11 +231,15 @@ AimPlan Planner::plan(
     selected.aim.position_world + context.T_barrel_world.translation();
   plan.yaw = selected.ballistic.yaw;
   plan.pitch = selected.ballistic.pitch;
+  plan.yaw_rate = feedforward_yaw_rate;
+  plan.pitch_rate = feedforward_pitch_rate;
   plan.fly_time = selected.ballistic.fly_time;
   plan.tracked_ready = selection.tracked_ready;
   plan.within_firing_window = selected.within_firing_window;
   plan.fire_permitted = plan.tracked_ready && plan.within_firing_window;
   plan.valid = true;
+  plan.center_aim_active = center_aim_engaged_;
+  plan.vehicle_center_world = vehicle_center_world;
   plan.armor_center_world = selected.armor.position_world;
   plan.armor_center_barrel = selected.armor.position_world + context.T_barrel_world.translation();
   plan.armor_rotation_world = selected.armor.rotation_world;
@@ -182,15 +257,23 @@ AimPlan Planner::plan(
   plan.quadratic_drag_coefficient =
     config.enable_air_resistance ? config.quadratic_drag_coefficient : 0.0;
   plan.muzzle_offset_barrel = config.muzzle_offset_barrel;
+  plan.bullet_diameter = config.bullet_diameter;
+  plan.bullet_radius_margin_scale = config.bullet_radius_margin_scale;
   const auto& aim_config = config.in_plate_aim;
-  // edge_margin 只收缩瞄点运动范围，留下跟随误差余量；开火边界仍是有效受击面。
-  // 若这里再次扣除边距，瞄点到达安全边缘后，几毫米跟随误差也会持续禁火。
-  plan.hit_half_width = 0.5 * (selected.armor.armor_type == ArmorType::Large
-    ? aim_config.large_width : aim_config.small_width) * aim_config.hit_margin_ratio;
-  plan.hit_half_height = 0.5 * aim_config.height * aim_config.hit_margin_ratio;
+  const double radius_deduction =
+    0.5 * config.bullet_diameter * config.bullet_radius_margin_scale;
+  // edge_margin 只收缩瞄点运动范围，留下跟随误差余量；开火边界仍是有效受击面（大弹丸按弹径扣减）。
+  plan.hit_half_width = std::max(
+    0.0,
+    0.5 * (selected.armor.armor_type == ArmorType::Large
+      ? aim_config.large_width : aim_config.small_width) * aim_config.hit_margin_ratio
+      - radius_deduction);
+  plan.hit_half_height = std::max(
+    0.0,
+    0.5 * aim_config.height * aim_config.hit_margin_ratio - radius_deduction);
 
   // 优化器读取旧快照；选定的 MPC 板内位置也必须在本帧成功后提交。
-  plan = applyTinyMpc(plan, target_state, robot_state, context.T_barrel_world, config);
+  plan = applyTinyMpc(plan, target_state, robot_state, context.T_barrel_world, config, &context);
 
   // 候选迭代和 MPC 始终读取同一旧快照。新观测的已选结果只提交一次。
   if (observation_fresh && (aim_state_.robot_id != plan.target_id

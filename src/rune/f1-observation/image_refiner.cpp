@@ -112,7 +112,8 @@ public:
         min_correlation_(min_correlation), diagnostics_(diagnostics) {}
 
   std::optional<std::size_t> add(cv::Point2f center,int half,bool affine,cv::Point2f displacement,
-                                 const Warp& initial_motion = {},int iterations = 40) {
+                                 const Warp& initial_motion = {},int iterations = 40,
+                                 bool allow_fallback_with_initial = false) {
     if (!finite(center) || center.x<0 || center.y<0 ||
         center.x>=images_.before.cols || center.y>=images_.before.rows) return {};
     const int x = cvRound(center.x), y = cvRound(center.y);
@@ -123,7 +124,9 @@ public:
       initial(0,2) += initial(0,0)*roi.x + initial(0,1)*roi.y - roi.x;
       initial(1,2) += initial(1,0)*roi.x + initial(1,1)*roi.y - roi.y;
     }
-    jobs_.push_back({{roi, initial, affine, iterations}, displacement, !initial_motion});
+    const bool allow_fallback = !initial_motion || allow_fallback_with_initial;
+    jobs_.push_back({{roi, initial, affine, iterations}, displacement, allow_fallback,
+                     initial_motion.has_value()});
     return jobs_.size() - 1;
   }
 
@@ -138,8 +141,10 @@ public:
     for (std::size_t i = 0; i < jobs_.size(); ++i) {
       results_[i] = first[i];
       const auto& job = jobs_[i];
-      if (results_[i] || !job.retry || !finite(job.displacement) || cv::norm(job.displacement)<2) continue;
+      if (results_[i] || !job.allow_fallback || !finite(job.displacement) ||
+          (!job.had_initial_motion && cv::norm(job.displacement)<2)) continue;
       auto region = job.region;
+      region.initial = cv::Matx23f::eye();
       region.initial(0,2) = job.displacement.x;
       region.initial(1,2) = job.displacement.y;
       regions.push_back(region);
@@ -148,10 +153,10 @@ public:
     const auto second = estimate(regions, prepared, retries);
     for (std::size_t i = 0; i < retries.size(); ++i) results_[retries[i]] = second[i];
     // The existing motion check uses forward/backward CPU optical flow when ECC
-    // has insufficient image evidence and there is no verified body motion.
+    // has insufficient image evidence and fallback is allowed.
     for (std::size_t i = 0; i < jobs_.size(); ++i) {
       const auto& job = jobs_[i];
-      if (!results_[i] && job.retry)
+      if (!results_[i] && job.allow_fallback)
         results_[i] = opticalFlow(images_, job.region.roi, job.region.affine);
     }
     jobs_.clear();
@@ -165,7 +170,8 @@ private:
   struct Job {
     detail::EccRegion region;
     cv::Point2f displacement;
-    bool retry;
+    bool allow_fallback;
+    bool had_initial_motion;
   };
 
   std::vector<Warp> estimate(const std::vector<detail::EccRegion>& regions,
@@ -737,10 +743,17 @@ void ImageRefiner::update(Frame& frame) {
       if (!target) continue;
       feature_associations[index]=int(target-previous_detections_.data());
       const auto old_center=targetCenter(*raw_target);
+      const auto displacement=center-old_center;
       double radius=0;
       for (const auto& p : targetPoints(*raw_target)) radius=std::max(radius,cv::norm(p-old_center));
-      const int half=static_cast<int>(std::clamp(std::ceil(radius+15),20.0,128.0));
-      association.target_request = batch.add(old_center,half,true,center-old_center);
+      const auto midpoint=(old_center+center)*.5F;
+      const int half=static_cast<int>(std::clamp(std::ceil(radius+.5*cv::norm(displacement)+8.0),20.0,128.0));
+      Warp target_initial;
+      if (raw_target->point_valid[4] && current.point_valid[4] &&
+          finite(raw_target->center_r) && finite(current.center_r)) {
+        target_initial=sharedBladeMotion(old_center,raw_target->center_r,center,current.center_r);
+      }
+      association.target_request = batch.add(midpoint,half,true,displacement,target_initial,40,true);
     }
     batch.run();
     for (std::size_t index=0;index<frame.detections.size();++index) {
@@ -776,7 +789,7 @@ void ImageRefiner::update(Frame& frame) {
         bool consistent=valid;
         for (const auto [a,b] : {std::pair{0,3},std::pair{1,2}}) {
           const double length=cv::norm(predicted[a]-predicted[b]);
-          consistent &= std::abs(cv::norm(now[a]-now[b])-length)<=std::max(2.0,.08*length);
+          consistent &= std::abs(cv::norm(now[a]-now[b])-length)<=std::max(2.5,.12*length);
         }
         if (!consistent) {
           std::fill_n(current.point_valid.begin(),4,false);

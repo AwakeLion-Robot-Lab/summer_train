@@ -34,14 +34,15 @@ void readValue(
 }
 
 // 可选项只在键存在且能解析时赋值，“没写”和“写了”要分得开。
-void readValue(const YAML::Node& section, const char* key, std::optional<float>& value)
+template <typename T>
+void readValue(const YAML::Node& section, const char* key, std::optional<T>& value)
 {
   if (!section || !section[key]) {
     return;
   }
 
   try {
-    value = section[key].as<float>();
+    value = section[key].as<T>();
   } catch (const YAML::Exception& error) {
     L6Telemetry::logWarn("auto-aim config invalid field", key, error.what());
   }
@@ -372,10 +373,103 @@ AutoAimConfig loadAutoAimConfig(const std::string& path)
   const YAML::Node root = YAML::LoadFile(path);
   if (root["mode"]) {
     const int mode = root["mode"].as<int>();
-    if (mode < 1 || mode > 3) {
-      throw std::runtime_error("mode must be 1 (armor), 2 (small rune), or 3 (big rune)");
+    if (mode < 1 || mode > 4) {
+      throw std::runtime_error(
+        "mode must be 1 (armor), 2 (small rune), 3 (big rune), or 4 (heavy armor)");
     }
     config.mode = static_cast<AimMode>(mode);
+  }
+  const YAML::Node heavy = root["heavy"];
+  if (heavy) {
+    if (!heavy.IsMap()) {
+      throw std::runtime_error("heavy must be a map");
+    }
+    const YAML::Node center_aim = heavy["center_aim"];
+    if (center_aim) {
+      if (!center_aim.IsMap()) {
+        throw std::runtime_error("heavy.center_aim must be a map");
+      }
+      readValue(center_aim, "enter_spin_rps", config.heavy.center_aim.enter_spin_rps);
+      readValue(center_aim, "exit_spin_rps", config.heavy.center_aim.exit_spin_rps);
+      readValue(center_aim, "max_center_angle_deg", config.heavy.center_aim.max_center_angle_deg);
+      readValue(
+        center_aim, "use_ballistic_plate_hit_gate",
+        config.heavy.center_aim.use_ballistic_plate_hit_gate);
+      readValue(center_aim, "settle_yaw_deg", config.heavy.center_aim.settle_yaw_deg);
+      readValue(center_aim, "settle_pitch_deg", config.heavy.center_aim.settle_pitch_deg);
+      readValue(center_aim, "lock_stable_frames", config.heavy.center_aim.lock_stable_frames);
+    }
+
+    const YAML::Node ballistic = heavy["ballistic"];
+    if (ballistic) {
+      if (!ballistic.IsMap()) {
+        throw std::runtime_error("heavy.ballistic must be a map");
+      }
+      readValue(ballistic, "bullet_diameter_m", config.heavy.bullet_diameter_m);
+      readValue(
+        ballistic, "quadratic_drag_coefficient_per_m",
+        config.heavy.quadratic_drag_coefficient_per_m);
+      readValue(
+        ballistic, "linear_drag_coefficient_per_s",
+        config.heavy.linear_drag_coefficient_per_s);
+      readValue(ballistic, "enable_air_resistance", config.heavy.enable_air_resistance);
+      readValue(ballistic, "default_bullet_speed_mps", config.heavy.default_bullet_speed_mps);
+      readValue(ballistic, "min_bullet_speed_mps", config.heavy.min_bullet_speed_mps);
+      readValue(ballistic, "max_bullet_speed_mps", config.heavy.max_bullet_speed_mps);
+      readValue(ballistic, "speed_outlier_jump_mps", config.heavy.speed_outlier_jump_mps);
+      readValue(ballistic, "speed_filter_window", config.heavy.speed_filter_window);
+      if (ballistic["muzzle_offset_barrel_m"]) {
+        const YAML::Node offset = ballistic["muzzle_offset_barrel_m"];
+        if (!offset.IsSequence() || offset.size() != 3) {
+          throw std::runtime_error(
+            "heavy.ballistic.muzzle_offset_barrel_m must be a 3-element sequence [L_x, d_y, d_z]");
+        }
+        config.heavy.muzzle_offset_barrel_m = Eigen::Vector3d{
+          offset[0].as<double>(), offset[1].as<double>(), offset[2].as<double>()};
+      }
+    }
+
+    const YAML::Node latency = heavy["latency"];
+    if (latency) {
+      if (!latency.IsMap()) {
+        throw std::runtime_error("heavy.latency must be a map");
+      }
+      if (latency["fire_delay_s"]) {
+        const double delay = latency["fire_delay_s"].as<double>();
+        config.heavy.high_speed_fire_delay_s = delay;
+        config.heavy.low_speed_fire_delay_s = delay;
+      }
+      readValue(latency, "high_speed_fire_delay_s", config.heavy.high_speed_fire_delay_s);
+      readValue(latency, "low_speed_fire_delay_s", config.heavy.low_speed_fire_delay_s);
+      readValue(latency, "decision_speed_rad_s", config.heavy.decision_speed_rad_s);
+    }
+
+    const YAML::Node mpc = heavy["mpc"];
+    if (mpc) {
+      if (!mpc.IsMap()) {
+        throw std::runtime_error("heavy.mpc must be a map");
+      }
+      readValue(mpc, "enable", config.heavy.mpc_enable);
+      readValue(mpc, "max_iterations", config.heavy.mpc_max_iterations);
+      readValue(mpc, "yaw_min_acceleration_rad_s2", config.heavy.yaw_min_acceleration_rad_s2);
+      readValue(mpc, "yaw_max_acceleration_rad_s2", config.heavy.yaw_max_acceleration_rad_s2);
+      readValue(mpc, "pitch_min_acceleration_rad_s2", config.heavy.pitch_min_acceleration_rad_s2);
+      readValue(mpc, "pitch_max_acceleration_rad_s2", config.heavy.pitch_max_acceleration_rad_s2);
+    }
+
+    const YAML::Node heavy_fire = heavy["fire"];
+    if (heavy_fire) {
+      if (!heavy_fire.IsMap()) {
+        throw std::runtime_error("heavy.fire must be a map");
+      }
+      readValue(heavy_fire, "stop_fire_on_temp_lost", config.heavy.stop_fire_on_temp_lost);
+      readValue(heavy_fire, "stop_fire_on_aim_error", config.heavy.stop_fire_on_aim_error);
+      readValue(heavy_fire, "hit_margin_ratio", config.heavy.hit_margin_ratio);
+      readValue(
+        heavy_fire, "bullet_radius_margin_scale", config.heavy.bullet_radius_margin_scale);
+      readDegrees(heavy_fire, "min_yaw_tolerance_deg", config.heavy.min_yaw_tolerance);
+      readDegrees(heavy_fire, "min_pitch_tolerance_deg", config.heavy.min_pitch_tolerance);
+    }
   }
   const YAML::Node rune = root["rune"];
   if (rune) {
@@ -399,10 +493,16 @@ AutoAimConfig loadAutoAimConfig(const std::string& path)
       if (geometry["radius_m"]) config.rune.geometry.radius_m = geometry["radius_m"].as<double>();
       if (geometry["armor_half_width_m"]) config.rune.geometry.armor_half_width_m = geometry["armor_half_width_m"].as<double>();
       if (geometry["armor_half_height_m"]) config.rune.geometry.armor_half_height_m = geometry["armor_half_height_m"].as<double>();
+      if (geometry["center_r_z_offset_m"]) config.rune.geometry.center_r_z_offset_m = geometry["center_r_z_offset_m"].as<double>();
       for (const double value : {config.rune.geometry.radius_m,
                                 config.rune.geometry.armor_half_width_m,
                                 config.rune.geometry.armor_half_height_m}) {
         if (!std::isfinite(value) || value < 0) throw std::runtime_error("rune.geometry must contain finite, non-negative measured dimensions");
+      }
+      if (!std::isfinite(config.rune.geometry.center_r_z_offset_m) ||
+          (config.rune.geometry.radius_m > 0 &&
+           std::abs(config.rune.geometry.center_r_z_offset_m) >= config.rune.geometry.radius_m)) {
+        throw std::runtime_error("rune.geometry.center_r_z_offset_m must be finite and smaller than radius_m");
       }
       readRuneNumberedAnchors(geometry["numbered_anchors_m"],config.rune.geometry);
     }
@@ -657,6 +757,97 @@ AutoAimConfig loadAutoAimConfig(const std::string& path)
     std::string{L2Perception::backendName(config.inference_backend)},
     config.model_path.string(), config.inference_device);
   return config;
+}
+
+void applyHeavyModeOverrides(
+  const AutoAimConfig& auto_aim_config,
+  L4Planning::PlannerTuning& planner_tuning,
+  L5Control::FireConfig& fire_config)
+{
+  if (auto_aim_config.mode != AimMode::HeavyArmor) {
+    return;
+  }
+  const HeavyArmorConfig& heavy = auto_aim_config.heavy;
+
+  // 1) 发射延迟覆写
+  planner_tuning.latency.high_speed_fire_delay = heavy.high_speed_fire_delay_s;
+  planner_tuning.latency.low_speed_fire_delay = heavy.low_speed_fire_delay_s;
+  if (heavy.decision_speed_rad_s) {
+    planner_tuning.latency.decision_speed = *heavy.decision_speed_rad_s;
+  }
+
+  // 2) 42mm 大弹丸弹道与弹速滤波覆写
+  planner_tuning.default_bullet_speed = heavy.default_bullet_speed_mps;
+  planner_tuning.bullet_speed_filter.min_speed_mps = heavy.min_bullet_speed_mps;
+  planner_tuning.bullet_speed_filter.max_speed_mps = heavy.max_bullet_speed_mps;
+  planner_tuning.bullet_speed_filter.outlier_jump_mps = heavy.speed_outlier_jump_mps;
+  planner_tuning.bullet_speed_filter.window_size = heavy.speed_filter_window;
+
+  auto& planner = planner_tuning.planner;
+  planner.bullet_diameter = heavy.bullet_diameter_m;
+  planner.bullet_radius_margin_scale = heavy.bullet_radius_margin_scale;
+  planner.enable_air_resistance = heavy.enable_air_resistance.value_or(true);
+  planner.quadratic_drag_coefficient = heavy.quadratic_drag_coefficient_per_m;
+  if (heavy.linear_drag_coefficient_per_s) {
+    planner.linear_drag_coefficient = *heavy.linear_drag_coefficient_per_s;
+  }
+  if (heavy.muzzle_offset_barrel_m) {
+    planner.muzzle_offset_barrel = *heavy.muzzle_offset_barrel_m;
+  }
+
+  // 3) 锁心等板规划覆写：始终瞄准预测车辆中心正前缘，关闭板内偏心瞄点
+  planner.center_aim = heavy.center_aim;
+  planner.center_aim.enable = true;
+  planner.in_plate_aim.enable = false;
+  planner.in_plate_aim.hit_margin_ratio = heavy.hit_margin_ratio;
+  if (planner.in_plate_aim.aim_margin_ratio > planner.in_plate_aim.hit_margin_ratio) {
+    planner.in_plate_aim.aim_margin_ratio = planner.in_plate_aim.hit_margin_ratio;
+  }
+  const double effective_aim_ratio =
+    planner.in_plate_aim.aim_margin_ratio > 0.0
+      ? planner.in_plate_aim.aim_margin_ratio
+      : planner.in_plate_aim.hit_margin_ratio;
+  const double min_plate_half =
+    0.5 * std::min({planner.in_plate_aim.small_width,
+                    planner.in_plate_aim.large_width,
+                    planner.in_plate_aim.height})
+    * effective_aim_ratio;
+  if (std::isfinite(min_plate_half) && min_plate_half > 0.0
+      && planner.in_plate_aim.edge_margin >= min_plate_half) {
+    planner.in_plate_aim.edge_margin = 0.5 * min_plate_half;
+  }
+
+  // 4) 重装云台 MPC 覆写
+  planner.enable_mpc = heavy.mpc_enable;
+  planner.mpc_max_iterations = heavy.mpc_max_iterations;
+  planner.min_yaw_acceleration = heavy.yaw_min_acceleration_rad_s2;
+  planner.max_yaw_acceleration = heavy.yaw_max_acceleration_rad_s2;
+  planner.min_pitch_acceleration = heavy.pitch_min_acceleration_rad_s2;
+  planner.max_pitch_acceleration = heavy.pitch_max_acceleration_rad_s2;
+
+  // 5) L5 重装火控覆写（保留顶层 fire.shoot_enable，持续置 shoot=1）
+  fire_config.stop_fire_on_temp_lost = heavy.stop_fire_on_temp_lost;
+  fire_config.stop_fire_on_aim_error = heavy.stop_fire_on_aim_error;
+  fire_config.hit_margin_ratio = heavy.hit_margin_ratio;
+  fire_config.bullet_diameter = heavy.bullet_diameter_m;
+  fire_config.bullet_radius_margin_scale = heavy.bullet_radius_margin_scale;
+  fire_config.use_ballistic_plate_hit_gate = heavy.center_aim.use_ballistic_plate_hit_gate;
+  fire_config.min_yaw_tolerance = heavy.min_yaw_tolerance;
+  fire_config.min_pitch_tolerance = heavy.min_pitch_tolerance;
+
+  // 6) 覆写后统一重校验，避免非法重装参数流入实机运行
+  L4Planning::validatePlannerTuning(planner_tuning);
+  if (!std::isfinite(fire_config.hit_margin_ratio)
+      || fire_config.hit_margin_ratio <= 0.0
+      || fire_config.hit_margin_ratio > 1.0
+      || !std::isfinite(fire_config.bullet_diameter)
+      || fire_config.bullet_diameter < 0.0
+      || !std::isfinite(fire_config.bullet_radius_margin_scale)
+      || fire_config.bullet_radius_margin_scale < 0.0
+      || !positiveFinite(fire_config.min_yaw_tolerance)
+      || !positiveFinite(fire_config.min_pitch_tolerance)) {
+    throw std::invalid_argument("heavy fire configuration contains invalid values");
+  }
 }
 
 void applyThresholds(

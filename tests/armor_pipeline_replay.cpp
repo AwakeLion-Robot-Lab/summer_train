@@ -44,6 +44,7 @@ ReplaySummary replay(const std::vector<cv::Mat>& images, double fps,
   serial_config.enable = false;
   L1Sensor::SerialWorker serial(serial_config); // Only read telemetry counters.
   const ReplayPose poses;
+  tools::plotjuggler::GimbalCommandAligner gimbal_cmd_aligner;
   int index = 0;
   const int count = static_cast<int>(images.size());
   const auto produce = [&]() -> std::optional<ArmorVisionPacket> {
@@ -102,7 +103,10 @@ ReplaySummary replay(const std::vector<cv::Mat>& images, double fps,
       mix(std::bit_cast<std::uint64_t>(static_cast<double>(command->pitch)));
     }
     // Real telemetry serialization and overlay drawing, without network or GUI.
-    const auto telemetry = telemetryFrame(packet.image_pose, state, {}, packet.target,
+    const double t_sec = std::chrono::duration<double>(
+      packet.timing.captured_at.time_since_epoch()).count();
+    const auto gimbal_cmd_sample = gimbal_cmd_aligner.update(t_sec, packet.image_pose, command);
+    const auto telemetry = telemetryFrame(gimbal_cmd_sample, state, {}, packet.target,
       packet.track_state, plan, controller.lastDecision(), command.has_value(), serial,
       packet.timing.captured_at, packet.match_count, packet.tracker_drops, 0).dump();
     if (telemetry.empty()) throw std::runtime_error("empty telemetry");
@@ -144,7 +148,8 @@ int main(int argc, char** argv) {
   try {
     auto config = runtime::loadAutoAimConfig("config/auto_aim.yaml");
     if (argc > 2) config.inference.device = argv[2];
-    const auto tuning = L4Planning::loadPlannerTuning("config/planner_config.yaml");
+    auto tuning = L4Planning::loadPlannerTuning("config/planner_config.yaml");
+    runtime::applyHeavyModeOverrides(config, tuning, config.fire);
     const auto calibration = L1Sensor::loadCameraCalibration(
       YAML::LoadFile("config/camera_config.yaml")["calibration"], "replay");
     cv::VideoCapture video(argc > 1 ? argv[1] : "video/3m_run_mid.avi");

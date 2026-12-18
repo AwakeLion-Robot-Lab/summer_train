@@ -10,6 +10,7 @@
 #include "l3_planning/tiny_mpc.hpp"
 #include "l4_control/controller.hpp"
 #include "l4_control/fire_decision.hpp"
+#include "l5_telemetry/math.hpp"
 #include "l5_telemetry/so3.hpp"
 #include "sensor/serial/serial_worker.hpp"
 
@@ -21,9 +22,14 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <mutex>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -792,6 +798,344 @@ void testBallisticSolverQuadraticDragMuzzleAndJacobian() {
   }
 }
 
+void testSpinningCenteredMpcFullCycleSmoothness() {
+  using Clock = std::chrono::steady_clock;
+  const auto t0 = Clock::now();
+  auto tuning = L4Planning::loadPlannerTuning("config/planner_config.yaml");
+  expect(tuning.planner.enable_mpc, "default planner_config.yaml should enable MPC");
+  expect(!tuning.planner.mpc_closed_loop,
+         "default planner_config.yaml should decouple MPC from lagging gimbal feedback (closed_loop: false)");
+  expect(tuning.planner.mpc_max_iterations >= 50,
+         "default planner_config.yaml should allow enough ADMM iterations for spinning convergence");
+
+  L4Planning::Planner planner(tuning.planner);
+  L4Planning::PlannerContext ctx;
+  ctx.config = tuning.planner;
+  ctx.latency = tuning.latency;
+  ctx.armor_score_weights = tuning.armor_score_weights;
+  ctx.facing_angle_good = tuning.facing_angle_good;
+  ctx.facing_angle_bad = tuning.facing_angle_bad;
+
+  L3Estimation::TargetState base_target;
+  base_target.robot_id = 3;
+  base_target.armor_count = 4;
+  base_target.center = Eigen::Vector3d(4.0, 0.0, -0.2);
+  base_target.velocity = Eigen::Vector3d::Zero();
+  base_target.yaw = 0.0;
+  base_target.yaw_rate = 2.25;  // ~0.70 s per armor switch
+  base_target.radius = 0.26;
+  base_target.covariance = L3Estimation::StateCovariance::Identity() * 1e-6;
+
+  L1Sensor::RobotState robot;
+  robot.bullet_speed = 25.0;
+  double gimbal_yaw = 0.0;
+  double gimbal_yaw_vel = 0.0;
+  double gimbal_pitch_up = 0.0;
+
+  constexpr int kTotalSteps = 160;
+  int mpc_converged = 0;
+  double max_yaw_step_deg = 0.0;
+  double prev_cmd_yaw = 0.0;
+  bool has_prev_cmd = false;
+  int switch_count = 0;
+  int prev_armor_id = -1;
+
+  const auto bench_start = Clock::now();
+  for (int step = 0; step < kTotalSteps; ++step) {
+    const double t_s = 0.01 * step;
+    auto target = base_target;
+    target.timestamp = t0 + std::chrono::milliseconds(10 * step);
+    target.yaw = base_target.yaw + base_target.yaw_rate * t_s;
+
+    ctx.planning_time = target.timestamp + std::chrono::milliseconds(10);
+    robot.timestamp = ctx.planning_time;
+    robot.rpy = {0.0, -gimbal_pitch_up, gimbal_yaw};
+
+    const auto plan = planner.plan(target, robot, ctx);
+    expect(plan.valid, "spinning centered MPC plan invalid at step " + std::to_string(step));
+    if (plan.using_MPC) {
+      ++mpc_converged;
+    }
+    if (prev_armor_id >= 0 && plan.armor_id != prev_armor_id) {
+      ++switch_count;
+    }
+    prev_armor_id = plan.armor_id;
+
+    if (has_prev_cmd) {
+      const double step_deg =
+        std::abs(std::remainder(plan.yaw - prev_cmd_yaw, 2.0 * std::numbers::pi)) * 180.0 / std::numbers::pi;
+      max_yaw_step_deg = std::max(max_yaw_step_deg, step_deg);
+    }
+    prev_cmd_yaw = plan.yaw;
+    has_prev_cmd = true;
+
+    // 模拟真实云台 ~50 ms 响应滞后，验证指令波形不受云台滞后反噬。
+    const double yaw_err = std::remainder(plan.yaw - gimbal_yaw, 2.0 * std::numbers::pi);
+    const double acc = std::clamp(625.0 * yaw_err - 35.0 * gimbal_yaw_vel, -60.0, 60.0);
+    gimbal_yaw_vel += acc * 0.01;
+    gimbal_yaw = std::remainder(gimbal_yaw + gimbal_yaw_vel * 0.01, 2.0 * std::numbers::pi);
+    gimbal_pitch_up += 0.25 * (plan.pitch - gimbal_pitch_up);
+  }
+  const double avg_ms =
+    std::chrono::duration<double, std::milli>(Clock::now() - bench_start).count() / kTotalSteps;
+  std::cout << "  [info] spinning centered MPC: converged=" << mpc_converged << "/" << kTotalSteps
+            << " switches=" << switch_count
+            << " max_step_deg=" << max_yaw_step_deg
+            << " avg_plan_ms=" << avg_ms << '\n';
+  expect(switch_count >= 2, "spinning test should span at least 2 armor switches");
+  expect(mpc_converged == kTotalSteps,
+         "centered MPC must achieve 100% convergence across full spin cycle, got "
+           + std::to_string(mpc_converged) + "/" + std::to_string(kTotalSteps));
+  expect(max_yaw_step_deg < 1.2,
+         "centered MPC yaw step should stay smooth across switches, got "
+           + std::to_string(max_yaw_step_deg) + " deg");
+
+  // 2) 验证 135 fps（7.407 ms 非 10 ms 整数帧率）+ 真实 EskfTarget 快照下，
+  // 全局 10 ms 网格相位锁定 + ZOH 子步求值彻底消除下降沿拍频回勾，且不增加额外跳变。
+  {
+    L4Planning::Planner planner135(tuning.planner);
+    constexpr int kSteps135 = 240;  // ~1.78 s，跨越 2 次以上换板
+    constexpr double kDt135 = 1.0 / 135.0;
+    int conv135 = 0;
+    double max_step135_deg = 0.0;
+    int transition_hooks = 0;
+    std::vector<double> yaws_deg;
+    yaws_deg.reserve(kSteps135);
+
+    L3Estimation::EskfTarget base_eskf(
+      L3Estimation::ArmorName::Infantry3,
+      4.0, -2.25, 0.25, 0.0);
+    base_eskf.predict(1.0);
+
+    const auto start135 = Clock::now();
+    for (int step = 0; step < kSteps135; ++step) {
+      const double t_s = step * kDt135;
+      L3Estimation::EskfTarget eskf = base_eskf;
+      if (t_s > 0.0) {
+        eskf.predict(t_s);
+      }
+      auto target = L3Estimation::TargetState{};
+      target.robot_id = static_cast<int>(L3Estimation::ArmorName::Infantry3);
+      target.armor_count = 4;
+      target.timestamp = eskf.t();
+      const auto ex = eskf.ekf_x();
+      target.center = Eigen::Vector3d(ex[0], ex[2], ex[4]);
+      target.velocity = Eigen::Vector3d(ex[1], ex[3], ex[5]);
+      target.yaw = ex[6];
+      target.yaw_rate = ex[7];
+      target.radius = ex[8];
+      target.radius_offset = ex[9] - ex[8];
+      target.covariance = L3Estimation::StateCovariance::Identity() * 1e-6;
+      target.filter_state = eskf;
+
+      ctx.planning_time = eskf.t() + std::chrono::milliseconds(10);
+      robot.timestamp = ctx.planning_time;
+      robot.rpy = {0.0, 0.0, -0.22};  // 静止云台（-12.6 deg）
+
+      const auto plan = planner135.plan(target, robot, ctx);
+      expect(plan.valid, "135fps ESKF centered MPC plan invalid at step " + std::to_string(step));
+      if (plan.using_MPC) ++conv135;
+      const double y_deg = plan.yaw * 180.0 / std::numbers::pi;
+      if (!yaws_deg.empty()) {
+        max_step135_deg = std::max(max_step135_deg, std::abs(y_deg - yaws_deg.back()));
+      }
+      yaws_deg.push_back(y_deg);
+    }
+    const double avg_ms135 =
+      std::chrono::duration<double, std::milli>(Clock::now() - start135).count() / kSteps135;
+    // 在下降过渡段（相邻步长 < -0.10 deg）中检查是否存在反向回勾（紧邻前一步 > +0.005 deg 后一步又 < -0.10 deg）。
+    for (std::size_t i = 2; i + 1 < yaws_deg.size(); ++i) {
+      const double d_prev = yaws_deg[i - 1] - yaws_deg[i - 2];
+      const double d_curr = yaws_deg[i] - yaws_deg[i - 1];
+      const double d_next = yaws_deg[i + 1] - yaws_deg[i];
+      if (d_prev < -0.10 && d_curr > 0.005 && d_next < -0.10) {
+        ++transition_hooks;
+      }
+    }
+    std::cout << "  [info] 135fps ESKF centered MPC: converged=" << conv135 << "/" << kSteps135
+              << " hooks=" << transition_hooks
+              << " max_step_deg=" << max_step135_deg
+              << " avg_plan_ms=" << avg_ms135 << '\n';
+    expect(conv135 == kSteps135, "135fps ESKF centered MPC must achieve 100% convergence");
+    expect(transition_hooks == 0,
+           "135fps ESKF centered MPC must have zero falling-edge grid-aliasing hooks, got "
+             + std::to_string(transition_hooks));
+    expect(max_step135_deg < 0.9,
+           "135fps ESKF centered MPC step should stay smooth, got "
+             + std::to_string(max_step135_deg) + " deg");
+  }
+}
+
+void testSerialConfigAndWorkerImuDelay() {
+  using Clock = std::chrono::steady_clock;
+
+  // 1) YAML 加载与非法值归一校验
+  {
+    const auto cfg_live = L1Sensor::loadSerialConfig("config/serial_config.yaml");
+    expect(cfg_live.imu_delay_ms > 0.0 && cfg_live.imu_delay_ms <= 20.0,
+           "config/serial_config.yaml should configure a reasonable positive imu_delay_ms");
+
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto write_tmp = [&](const std::string& name, const std::string& content) {
+      const auto p = tmp_dir / name;
+      std::ofstream out(p);
+      expect(out.good(), "failed to write temp serial yaml");
+      out << content;
+      return p;
+    };
+
+    const auto p_valid = write_tmp("test_serial_imu_delay_valid.yaml",
+                                   "enable: false\nimu_delay_ms: 4.25\n");
+    const auto p_missing = write_tmp("test_serial_imu_delay_missing.yaml",
+                                     "enable: false\n");
+    const auto p_negative = write_tmp("test_serial_imu_delay_neg.yaml",
+                                      "enable: false\nimu_delay_ms: -2.5\n");
+    expect(std::abs(L1Sensor::loadSerialConfig(p_valid.string()).imu_delay_ms - 4.25) < 1e-9,
+           "valid imu_delay_ms should load verbatim");
+    expect(std::abs(L1Sensor::loadSerialConfig(p_missing.string()).imu_delay_ms - 0.0) < 1e-9,
+           "missing imu_delay_ms should default to 0.0");
+    expect(std::abs(L1Sensor::loadSerialConfig(p_negative.string()).imu_delay_ms - 0.0) < 1e-9,
+           "negative imu_delay_ms should clamp to 0.0");
+    std::filesystem::remove(p_valid);
+    std::filesystem::remove(p_missing);
+    std::filesystem::remove(p_negative);
+  }
+
+  // 2) 真实 PTY 回环验证：rxLoop 将 IMU 时间戳按 imu_delay_ms 回退，
+  //    并同步生效于 latestState、GimbalPoseCallback、waitPoseUntil 与 gimbalPoseAt 插值。
+  auto crc8 = [](const std::uint8_t* data, std::size_t len) -> std::uint8_t {
+    std::uint8_t crc = 0xFF;
+    for (std::size_t i = 0; i < len; ++i) {
+      crc ^= data[i];
+      for (int bit = 0; bit < 8; ++bit) {
+        crc = (crc & 0x01) ? static_cast<std::uint8_t>((crc >> 1) ^ 0x8C)
+                           : static_cast<std::uint8_t>(crc >> 1);
+      }
+    }
+    return crc;
+  };
+  auto crc16 = [](const std::uint8_t* data, std::size_t len) -> std::uint16_t {
+    std::uint16_t crc = 0xFFFF;
+    for (std::size_t i = 0; i < len; ++i) {
+      crc ^= data[i];
+      for (int bit = 0; bit < 8; ++bit) {
+        crc = (crc & 0x0001) ? static_cast<std::uint16_t>((crc >> 1) ^ 0x8408)
+                             : static_cast<std::uint16_t>(crc >> 1);
+      }
+    }
+    return crc;
+  };
+  auto encodeRx = [&](float yaw_rad, std::uint8_t seq) {
+    L1Sensor::SerialProtocol::RxPacket pkt{};
+    pkt.frame_header.sof = 0xA0;
+    pkt.frame_header.data_length = sizeof(pkt.data);
+    pkt.frame_header.seq = seq;
+    pkt.frame_header.cmd_id = 0x0002;
+    pkt.frame_header.crc8 = crc8(reinterpret_cast<const std::uint8_t*>(&pkt.frame_header),
+                                 offsetof(L1Sensor::SerialProtocol::HeaderFrame, crc8));
+    pkt.data.roll = 0.0F;
+    pkt.data.yaw = yaw_rad;
+    pkt.data.pitch = 0.0F;
+    pkt.data.bullet_speed = 25.0F;
+    pkt.data.heat = 0.0F;
+    pkt.data.enemy_color = 0;
+    pkt.data.mode = 1;
+    pkt.crc16 = crc16(reinterpret_cast<const std::uint8_t*>(&pkt),
+                      sizeof(pkt) - sizeof(pkt.crc16));
+    std::vector<std::uint8_t> bytes(sizeof(pkt));
+    std::memcpy(bytes.data(), &pkt, sizeof(pkt));
+    return bytes;
+  };
+
+  int master_fd = ::posix_openpt(O_RDWR | O_NOCTTY);
+  expect(master_fd >= 0, "posix_openpt failed for imu_delay test");
+  expect(::grantpt(master_fd) == 0 && ::unlockpt(master_fd) == 0,
+         "grantpt/unlockpt failed for imu_delay test");
+  const char* slave_name = ::ptsname(master_fd);
+  expect(slave_name != nullptr, "ptsname failed for imu_delay test");
+
+  L1Sensor::SerialConfig cfg;
+  cfg.enable = true;
+  cfg.device = slave_name;
+  cfg.baud_rate = 115200;
+  cfg.read_timeout_ms = 2;
+  cfg.tx_rate_hz = 20;
+  cfg.pose_wait_ms = 50;
+  cfg.imu_delay_ms = 8.0;
+
+  std::mutex cb_mutex;
+  std::vector<Clock::time_point> cb_timestamps;
+  L1Sensor::SerialWorker worker(cfg);
+  worker.setGimbalPoseCallback(
+    [&](const Eigen::Quaterniond&, Clock::time_point ts) {
+      std::lock_guard<std::mutex> lock(cb_mutex);
+      cb_timestamps.push_back(ts);
+    });
+  expect(worker.start(), "SerialWorker failed to start for imu_delay test");
+
+  // 等从端打开并配置好串口再发 RX 帧。
+  const auto open_deadline = Clock::now() + std::chrono::seconds(1);
+  while (worker.sentCommandCount() == 0 && Clock::now() < open_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(worker.sentCommandCount() > 0, "SerialWorker did not open slave PTY");
+
+  auto sendPacketAndWait = [&](float yaw_rad, std::uint8_t seq, std::uint64_t expected_count) {
+    const auto send_time = Clock::now();
+    const auto raw = encodeRx(yaw_rad, seq);
+    const ssize_t written = ::write(master_fd, raw.data(), raw.size());
+    expect(written == static_cast<ssize_t>(raw.size()), "failed writing RX packet to PTY");
+    const auto deadline = Clock::now() + std::chrono::milliseconds(200);
+    while (worker.receivedStateCount() < expected_count && Clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    expect(worker.receivedStateCount() >= expected_count,
+           "SerialWorker did not receive RX packet #" + std::to_string(expected_count));
+    return send_time;
+  };
+
+  const auto wall_t1 = sendPacketAndWait(0.0F, 1, 1);
+  const auto st1 = worker.latestState();
+  expect(st1.has_value(), "missing first RobotState");
+  const double shift1_ms =
+    std::chrono::duration<double, std::milli>(wall_t1 - st1->timestamp).count();
+  // st1->timestamp = arrival - 8ms；由于 arrival >= wall_t1，wall_t1 - st1->timestamp 应接近 8ms（略小于 8ms）。
+  expect(shift1_ms > 4.0 && shift1_ms <= 8.5,
+         "first IMU timestamp not pulled back by ~8ms, got shift=" + std::to_string(shift1_ms) + " ms");
+  // 未收到第 2 包前，历史末端早于 wall_t1 - 2ms，hasPoseCovering 应为 false。
+  expect(!worker.hasPoseCovering(wall_t1 - std::chrono::milliseconds(2)),
+         "shifted history must not yet cover timestamp after shifted packet #1");
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(24));
+  const auto wall_t2 = sendPacketAndWait(0.4F, 2, 2);
+  const auto st2 = worker.latestState();
+  expect(st2.has_value(), "missing second RobotState");
+  expect(worker.hasPoseCovering(wall_t1 - std::chrono::milliseconds(2)),
+         "shifted history should cover query once packet #2 arrives");
+
+  // 回调时间戳必须与 latestState 完全一致。
+  {
+    std::lock_guard<std::mutex> lock(cb_mutex);
+    expect(cb_timestamps.size() == 2, "expected 2 gimbal pose callbacks");
+    expect(cb_timestamps[0] == st1->timestamp && cb_timestamps[1] == st2->timestamp,
+           "callback timestamps must match compensated RobotState timestamps");
+  }
+
+  // 在两包到达壁钟中点 (wall_t1 + wall_t2)/2 查询姿态：
+  // 无回退时插值 yaw ≈ 0.20 rad；回退 8 ms 后该时刻落在两包物理采样区间后半段（更接近第 2 包），
+  // 插值 yaw 应显著大于 0.20 rad（约 (12 + 8)/24 * 0.4 ≈ 0.33 rad）。
+  const auto wall_mid = wall_t1 + (wall_t2 - wall_t1) / 2;
+  const auto pose_mid = worker.gimbalPoseAt(wall_mid);
+  expect(pose_mid.has_value(), "gimbalPoseAt(wall_mid) returned empty");
+  const double yaw_mid = L6Telemetry::eulers(pose_mid->toRotationMatrix(), 2, 1, 0)[0];
+  expect(yaw_mid > 0.27 && yaw_mid <= 0.401,
+         "compensated interpolation at wall_mid should shift toward newer yaw (>0.27 rad), got "
+           + std::to_string(yaw_mid));
+
+  worker.stop();
+  ::close(master_fd);
+}
+
 }  // namespace
 
 int main() {
@@ -808,6 +1152,8 @@ int main() {
     std::cout << "[PASS] Color-aware ArmorRefiner (clutter + near-border)\n";
     testSerialWorkerEventWakeup();
     std::cout << "[PASS] SerialWorker event-driven TX wakeup\n";
+    testSerialConfigAndWorkerImuDelay();
+    std::cout << "[PASS] SerialConfig & SerialWorker imu_delay_ms timestamp compensation\n";
     testEskfSnapshotCovariancePropagation();
     std::cout << "[PASS] ESKF snapshot analytical SO(3) covariance propagation\n";
     testPerAxisForeshorteningAndAimMargin();
@@ -820,6 +1166,8 @@ int main() {
     std::cout << "[PASS] BulletSpeedEstimator range gate, jam rejection & regime switch\n";
     testBallisticSolverQuadraticDragMuzzleAndJacobian();
     std::cout << "[PASS] BallisticSolver quadratic drag vs RK4, 3D muzzle offset & Jacobian\n";
+    testSpinningCenteredMpcFullCycleSmoothness();
+    std::cout << "[PASS] Spinning centered MPC 100% convergence & smooth transitions\n";
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

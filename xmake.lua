@@ -106,6 +106,8 @@ target("newvision")
     add_files("tools/tiny_MPC/*.cpp")
     add_files("tools/geometry/*.cpp")
     add_headerfiles("tools/geometry/*.hpp")
+    add_files("tools/plotjuggler_recorder/*.cpp")
+    add_headerfiles("tools/plotjuggler_recorder/*.hpp")
     add_includedirs("tools", {public = true})
     add_files("tools/camera_sdk/hikrobot/hikrobot.cpp")
     add_files("tools/camera_sdk/mindvision/mindvision.cpp")
@@ -129,6 +131,9 @@ target("newvision")
     add_rpathdirs("$(projectdir)/tools/camera_sdk/hikrobot/lib/amd64", "$(projectdir)/tools/camera_sdk/mindvision/lib/amd64", {public = true})
     add_links("MvCameraControl", "MVSDK", "usb-1.0", {public = true})
     add_syslinks("pthread", "rt", {public = true})
+    if is_plat("linux") then
+        add_syslinks("X11", {public = true})
+    end
     if has_config("use_xrepo_deps") then
         add_packages("opencv", "yaml-cpp", {public = true})
     elseif has_config("use_system_deps") then
@@ -396,6 +401,38 @@ local standalone_tests = {
     serial_protocol_smoke = {
         files    = {"src/sensor/serial/serial_protocol.cpp", "src/armor/l5_telemetry/logger.cpp"},
         includes = {"include", "include/armor", "tools/logger/include", "tools/logger/include/3rdparty"},
+    },
+    plotjuggler_telemetry_smoke = {
+        files    = {
+            "tools/plotjuggler_recorder/plotjuggler_telemetry.cpp",
+            "tools/plotjuggler_recorder/plotjuggler_recorder.cpp",
+            "src/armor/l5_telemetry/math.cpp",
+            "src/armor/l5_telemetry/udp_json_sender.cpp",
+        },
+        includes = {
+            "include",
+            "include/armor",
+            "tools",
+            "/usr/include/eigen3",
+            "tools/logger/include/3rdparty",
+        },
+        opencv = {"opencv_core"},
+        syslinks = is_plat("linux") and {"pthread", "X11"} or {"pthread"},
+    },
+    gimbal_pose_predictor_smoke = {
+        files = {
+            "src/runtime/gimbal_pose_predictor.cpp",
+            "src/armor/l5_telemetry/math.cpp",
+            "tools/tiny_MPC/track_planner.cpp",
+            "tools/tiny_MPC/plate_region.cpp",
+        },
+        includes = {
+            "include",
+            "include/armor",
+            "/usr/include/eigen3",
+        },
+        opencv = {"opencv_core"},
+        syslinks = {"pthread"},
     },
     -- IESKF/车辆模型相关测试由完整 newvision 目标提供依赖。
 }

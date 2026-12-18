@@ -72,6 +72,26 @@ struct Ballistic {
   bool valid{false};
 };
 
+// 重装锁心等板配置：目标自转转速达到阈值时锁预测车心正前缘等板；
+// 转速较低（低于阈值）或静止时自动主动追踪装甲板（带滞回防止临界抖动）。
+struct CenterAimConfig {
+  bool enable{false};
+  // 切入/退出锁心等板的目标自转转速阈值，单位 r/s（转/秒，1 r/s = 2π rad/s）。
+  // 默认：>= 0.15 r/s（≈0.942 rad/s）切入锁心等板，< 0.12 r/s 退回主动追踪装甲板；
+  // 两者都设 0 表示无论转速多少始终锁心。
+  double enter_spin_rps{0.15};
+  double exit_spin_rps{0.12};
+  // 预测命中时刻允许装甲板相对中心视线的最大偏角（degree）；
+  // 0 表示不设额外固定角度门限，仅按有效受击面与弹丸直径自动换算撞线窗口。
+  double max_center_angle_deg{12.0};
+  // true 时 L5 对实际云台角做三维弹道-运动板面求交，落点在扣减弹径后的有效区内才开火。
+  bool use_ballistic_plate_hit_gate{true};
+  // 锁心稳定确认死区（degree）与连续确认帧数。
+  double settle_yaw_deg{1.5};
+  double settle_pitch_deg{1.5};
+  int lock_stable_frames{2};
+};
+
 // 有效受击面独立于 PnP 灯条尺寸；默认沿用现有火控中心 60% 区域。
 enum class InPlateAimMode : std::uint8_t { Center, FixedDiagonal, Independent, Mpc };
 
@@ -158,6 +178,10 @@ struct AimReference {
   double hit_half_width{0.0};
   double hit_half_height{0.0};
   bool armor_geometry_valid{false};
+  double bullet_diameter{0.0};
+  double bullet_radius_margin_scale{1.0};
+  Eigen::Vector3d vehicle_center_world{Eigen::Vector3d::Zero()};
+  bool center_aim_active{false};
 };
 
 // MPC 输出的单个可执行控制点。
@@ -201,6 +225,7 @@ struct AimPlan : AimReference {
 };
 
 struct PlannerConfig {
+  CenterAimConfig center_aim;
   InPlateAimConfig in_plate_aim;
   int max_iterations{20}; // 单块装甲板最大固定点迭代次数
   std::chrono::microseconds fly_time_tolerance{200}; // 飞行时间收敛阈值
@@ -217,6 +242,9 @@ struct PlannerConfig {
   double quadratic_drag_coefficient{0.0};
   // 枪口出膛点相对云台旋转中心的偏置 [L_x 前伸, d_y 左偏, d_z 上偏]，单位 m。
   Eigen::Vector3d muzzle_offset_barrel{Eigen::Vector3d::Zero()};
+  // 弹丸直径（m）及有效受击面半径扣减系数；0 表示沿用质点近似（17mm 默认），42mm 重装设 0.042。
+  double bullet_diameter{0.0};
+  double bullet_radius_margin_scale{1.0};
 
   // 切换或首次锁板时，yaw/pitch 分轴判断是否已经到位，单位 degree。
   double switch_yaw_dead_zone{5.0};

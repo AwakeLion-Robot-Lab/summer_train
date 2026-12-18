@@ -115,12 +115,21 @@ bool actualHit(const FireInput& input, const FireConfig& config, FireDecision& d
   }
   decision.predicted_fly_time = time;
   decision.predicted_hit_uv = (pose.linear().transpose() * relative).tail<2>();
-  // FireConfig 也可能更保守，取两套有效区的交集，始终围绕实体板心。
+  // FireConfig 也可能更保守，取两套有效区的交集，始终围绕实体板心并扣减大弹丸半径余量。
   const auto type = L3Estimation::armorTypeOf(input.target->name);
   const double width = type == L3Estimation::ArmorType::Big
     ? config.armor_width_big : config.armor_width_small;
-  const double half_width = std::min(plan.hit_half_width, 0.5 * width * config.hit_margin_ratio);
-  const double half_height = std::min(plan.hit_half_height, 0.5 * config.armor_height * config.hit_margin_ratio);
+  const double radius_deduction =
+    0.5 * config.bullet_diameter * config.bullet_radius_margin_scale;
+  const double cfg_half_width =
+    std::max(0.0, 0.5 * width * config.hit_margin_ratio - radius_deduction);
+  const double cfg_half_height =
+    std::max(0.0, 0.5 * config.armor_height * config.hit_margin_ratio - radius_deduction);
+  const double half_width = std::min(plan.hit_half_width, cfg_half_width);
+  const double half_height = std::min(plan.hit_half_height, cfg_half_height);
+  if (half_width <= 0.0 || half_height <= 0.0) {
+    return false;
+  }
   return decision.predicted_hit_uv.allFinite()
     && std::abs(decision.predicted_hit_uv.x()) <= half_width
     && std::abs(decision.predicted_hit_uv.y()) <= half_height;
@@ -193,7 +202,10 @@ FireDecision FireDecider::decide(const FireInput& input) const
     auto predicted = input.target->snapshot();
     if (plan.impact_time >= predicted.t()) predicted.predict(plan.impact_time);
     const double variance = predicted.covariance()(index,index);
-    double half_height = 0.5 * config_.armor_height * config_.hit_margin_ratio;
+    const double radius_deduction =
+      0.5 * config_.bullet_diameter * config_.bullet_radius_margin_scale;
+    double half_height = std::max(
+      0.0, 0.5 * config_.armor_height * config_.hit_margin_ratio - radius_deduction);
     if (plan.armor_geometry_valid) half_height = std::min(half_height,plan.hit_half_height);
     if (!std::isfinite(variance) || variance < 0 || !std::isfinite(half_height) ||
         half_height <= 0 || 2.0 * std::sqrt(variance) >= half_height) {
@@ -239,9 +251,13 @@ FireDecision FireDecider::decide(const FireInput& input) const
   if (config_.stop_fire_on_aim_error && !decision.aim_error_within_tolerance) {
     reject(RejectReason::AimError);
   }
-  decision.hit_inside_plate = input.compute_hit_diagnostics
+  const bool enforce_plate_hit = config_.use_ballistic_plate_hit_gate;
+  decision.hit_inside_plate = (input.compute_hit_diagnostics || enforce_plate_hit)
     ? actualHit(input, config_, decision)
     : false;
+  if (enforce_plate_hit && !decision.hit_inside_plate) {
+    reject(RejectReason::PlateHitMiss);
+  }
 
   const bool only_disabled = std::all_of(
     decision.reasons.begin(), decision.reasons.end(),
@@ -275,16 +291,22 @@ AimTolerance FireDecider::tolerance(
   const double line_of_sight = std::atan2(point.y(), point.x());
   const double facing = std::abs(std::cos(
     std::remainder(line_of_sight - armor_pose->w(), 2.0 * std::numbers::pi)));
+  const double radius_deduction =
+    0.5 * config_.bullet_diameter * config_.bullet_radius_margin_scale;
+  const double cfg_half_width =
+    std::max(0.0, 0.5 * width * config_.hit_margin_ratio - radius_deduction);
   const double effective_half_width = plan.armor_geometry_valid
-    ? std::min(plan.hit_half_width, 0.5 * width * config_.hit_margin_ratio)
-    : 0.5 * width * config_.hit_margin_ratio;
+    ? std::min(plan.hit_half_width, cfg_half_width)
+    : cfg_half_width;
 
   const double line_of_sight_pitch = std::atan2(point.z(), horizontal);
   const double tilt = std::abs(std::cos(
     L3Estimation::armorPitchOf(name) + line_of_sight_pitch));
+  const double cfg_half_height =
+    std::max(0.0, 0.5 * config_.armor_height * config_.hit_margin_ratio - radius_deduction);
   const double effective_half_height = plan.armor_geometry_valid
-    ? std::min(plan.hit_half_height, 0.5 * config_.armor_height * config_.hit_margin_ratio)
-    : 0.5 * config_.armor_height * config_.hit_margin_ratio;
+    ? std::min(plan.hit_half_height, cfg_half_height)
+    : cfg_half_height;
 
   double u_pos = effective_half_width;
   double u_neg = effective_half_width;

@@ -274,7 +274,7 @@ void NumberedPointEkf::update(const Keypoints& blade, DetectedContours& output, 
               output.gap_points[i] = cv::Point2f(filtered);
               const double posterior_px_var = std::clamp(
                   (point.variance + 0.25 * pose_sigma * pose_sigma) * gap_scale * gap_scale,
-                  0.36, 25.0);
+                  1.5, 25.0);
               output.gap_point_variances[i] = float(posterior_px_var);
             }
           }

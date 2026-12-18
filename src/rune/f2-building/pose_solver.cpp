@@ -141,14 +141,14 @@ std::optional<Pose> BuildingStage::solve(const std::vector<Observation>& observa
           p.anchors=model->pca_box;
           p.pixels=*box;
           if (anchor_count==anchors_.size()) {
-            p.anchors.emplace_back(0,0,0);
+            p.anchors.emplace_back(0,0,g.center_r_z_offset_m);
             p.pixels.emplace_back(o.keypoints.center_r);
           }
           p.pca=true;
         }
       }
     } else if (follow_only_ && i==reference && o.keypoints.point_valid[4]) {
-      p.anchors.emplace_back(0,0,0);
+      p.anchors.emplace_back(0,0,g.center_r_z_offset_m);
       p.pixels.emplace_back(o.keypoints.center_r);
     }
     if (use_numbered_anchors_ && o.keypoints.image_contours &&
@@ -228,7 +228,8 @@ std::optional<Pose> BuildingStage::solve(const std::vector<Observation>& observa
 
   std::vector<cv::Point3d> seed_anchors=ref->anchors;
   std::vector<cv::Point2d> seed_pixels=ref->pixels;
-  auto seed_method=cv::SOLVEPNP_IPPE;
+  const bool non_coplanar_center_r = std::abs(g.center_r_z_offset_m) > 1e-6;
+  auto seed_method = non_coplanar_center_r ? cv::SOLVEPNP_SQPNP : cv::SOLVEPNP_IPPE;
   if (seed_anchors.size()<4 && follow_only_) {
     seed_anchors.insert(seed_anchors.end(),ref->numbered_anchors.begin(),ref->numbered_anchors.end());
     seed_pixels.insert(seed_pixels.end(),ref->numbered_pixels.begin(),ref->numbered_pixels.end());
@@ -245,7 +246,7 @@ std::optional<Pose> BuildingStage::solve(const std::vector<Observation>& observa
     const auto R=rotation(initial);
     const cv::Vec3d normal(R(0,2),R(1,2),R(2,2));
     const double numerator=normal.dot(tv);
-    const auto center_pixel=project(std::vector<cv::Point3d>{{0,0,0}},initial,camera,distortion)[0];
+    const auto center_pixel=project(std::vector<cv::Point3d>{{0,0,g.center_r_z_offset_m}},initial,camera,distortion)[0];
     addAssignment([&](const Observation& o,cv::Point2d target) -> std::optional<double> {
       if (o.keypoints.point_valid[4] &&
           cv::norm(cv::Point2d(o.keypoints.center_r)-center_pixel)>g.max_center_disagreement_px) return {};
@@ -286,8 +287,9 @@ std::optional<Pose> BuildingStage::solve(const std::vector<Observation>& observa
       matches.push_back({p->index,sector,observations[p->index].keypoints.class_id==1,p->pca});
     }
     std::vector<cv::Mat> rotations,translations;
-    // 编号角点允许有深度差，联合解算使用支持非共面点的 SQPnP。
-    const auto method=follow_only_ || numbered_count>0 ? cv::SOLVEPNP_SQPNP : cv::SOLVEPNP_IPPE;
+    // 编号角点或前凸 R 标允许有深度差，联合解算使用支持非共面点的 SQPnP。
+    const auto method = (follow_only_ || numbered_count>0 || non_coplanar_center_r)
+        ? cv::SOLVEPNP_SQPNP : cv::SOLVEPNP_IPPE;
     if (anchors.size()<4) continue;
     if (!cv::solvePnPGeneric(anchors,pixels,camera,distortion,rotations,translations,false,method)) continue;
     for (std::size_t i=0;i<rotations.size();++i) {
