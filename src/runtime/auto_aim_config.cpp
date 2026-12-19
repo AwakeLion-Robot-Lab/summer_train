@@ -153,36 +153,6 @@ void normalize(AutoAimConfig& config)
     config.armor.height = armor_defaults.height;
   }
 
-  // 创新降权的门限和方差倍率必须有限且为正。
-  if (!positiveFinite(config.ieskf_target.corner_nis_gate))
-    config.ieskf_target.corner_nis_gate = 9.21;
-  if (!(std::isfinite(config.ieskf_target.corner_max_variance_scale) &&
-        config.ieskf_target.corner_max_variance_scale >= 1.0))
-    config.ieskf_target.corner_max_variance_scale = 25.0;
-
-  // 精修参数越界会让它静默失效（阈值 255 时二值图全黑，一块灯条也找不到）
-  // 或者全盘接受（端点距离无穷大时任何传统解都覆盖网络角点），都不会报错。
-  const L2Perception::ArmorRefinerConfig refiner_defaults;
-  if (!(config.refiner.binary_threshold > 0.0 &&
-        config.refiner.binary_threshold < 255.0)) {
-    config.refiner.binary_threshold = refiner_defaults.binary_threshold;
-  }
-  if (!positiveFinite(config.refiner.min_lightbar_length_px)) {
-    config.refiner.min_lightbar_length_px = refiner_defaults.min_lightbar_length_px;
-  }
-  if (!positiveFinite(config.refiner.max_endpoint_distance_px)) {
-    config.refiner.max_endpoint_distance_px = refiner_defaults.max_endpoint_distance_px;
-  }
-  if (!(config.refiner.min_lightbar_ratio > 0.0F &&
-        config.refiner.min_lightbar_ratio < config.refiner.max_lightbar_ratio)) {
-    config.refiner.min_lightbar_ratio = refiner_defaults.min_lightbar_ratio;
-    config.refiner.max_lightbar_ratio = refiner_defaults.max_lightbar_ratio;
-  }
-  if (!(config.refiner.max_angle_error_deg > 0.0F &&
-        config.refiner.max_angle_error_deg <= 90.0F)) {
-    config.refiner.max_angle_error_deg = refiner_defaults.max_angle_error_deg;
-  }
-
   // L2 阈值越界不会报错，只会静默失效：颜色比 <= 1 会让红蓝判定区间重叠。
   // 整板模型的置信度阈值在 applyThresholds 里挡。
   const L2Perception::LightFinderConfig light_finder_defaults;
@@ -620,15 +590,6 @@ AutoAimConfig loadAutoAimConfig(const std::string& path)
   readValue(armor, "big_width_m", config.armor.big_width);
   readValue(armor, "height_m", config.armor.height);
 
-  const YAML::Node refiner = root["refiner"];
-  readValue(refiner, "enable", config.refiner.enable);
-  readValue(refiner, "binary_threshold", config.refiner.binary_threshold);
-  readValue(refiner, "min_lightbar_length_px", config.refiner.min_lightbar_length_px);
-  readValue(refiner, "max_angle_error_deg", config.refiner.max_angle_error_deg);
-  readValue(refiner, "min_lightbar_ratio", config.refiner.min_lightbar_ratio);
-  readValue(refiner, "max_lightbar_ratio", config.refiner.max_lightbar_ratio);
-  readValue(refiner, "max_endpoint_distance_px", config.refiner.max_endpoint_distance_px);
-
   const YAML::Node light_finder = root["light_finder"];
   readValue(light_finder, "max_angle_deg", config.light_finder.max_angle_deg);
   readValue(light_finder, "min_length_px", config.light_finder.min_length);
@@ -648,9 +609,6 @@ AutoAimConfig loadAutoAimConfig(const std::string& path)
     light_finder, "profile_max_residual_px", config.light_finder.profile_max_residual_px);
 
   const YAML::Node ieskf = root["ieskf"];
-  readValue(ieskf, "robust_corners", config.ieskf_target.robust_corners);
-  readValue(ieskf, "corner_nis_gate", config.ieskf_target.corner_nis_gate);
-  readValue(ieskf, "corner_max_variance_scale", config.ieskf_target.corner_max_variance_scale);
   readValue(ieskf, "tracking_thres", config.ieskf_tracker.tracking_thres);
   readValue(ieskf, "lost_time_thres", config.ieskf_tracker.lost_time_thres);
   readValue(

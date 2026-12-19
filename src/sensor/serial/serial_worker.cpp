@@ -1,5 +1,6 @@
 #include "sensor/serial/serial_worker.hpp"
 #include "sensor/serial/pose_preview.hpp"
+#include "sensor/serial/rx_batch_timestamp.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -181,17 +182,24 @@ void SerialWorker::rxLoop() {
                         : 0.0) *
                    1000.0)));
   std::vector<std::uint8_t> buffer(rx_buffer_size);
+  RxBatchTimestampEstimator rx_timestamp_estimator;
 
   while (running_.load()) {
+    const bool was_open = port_.isOpen();
     if (!ensureOpen()) {
+      rx_timestamp_estimator.reset();
       std::this_thread::sleep_for(reconnect_interval);
       continue;
+    }
+    if (!was_open) {
+      rx_timestamp_estimator.reset();
     }
 
     const auto bytes_read = port_.read(buffer);
     if (bytes_read == 0) {
       continue;
     }
+    const auto batch_received_at = std::chrono::steady_clock::now();
 
     auto states = protocol_.feed(
         std::span<const std::uint8_t>{buffer.data(), bytes_read});
@@ -199,11 +207,10 @@ void SerialWorker::rxLoop() {
       continue;
     }
 
-    if (imu_delay > std::chrono::microseconds::zero()) {
-      for (auto &state : states) {
-        state.timestamp -= imu_delay;
-      }
-    }
+    const auto batch_time = imu_delay > std::chrono::microseconds::zero()
+                                ? batch_received_at - imu_delay
+                                : batch_received_at;
+    rx_timestamp_estimator.assign(states, batch_time);
 
     received_state_count_.fetch_add(states.size());
 

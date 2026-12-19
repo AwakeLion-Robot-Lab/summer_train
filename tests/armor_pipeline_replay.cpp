@@ -64,11 +64,16 @@ ReplaySummary replay(const std::vector<cv::Mat>& images, double fps,
   };
   ReplaySummary result;
   const auto mix = [&](std::uint64_t v) { result.hash ^= v; result.hash *= 1099511628211ULL; };
-  std::vector<double> waits, consumers, visions;
+  std::vector<double> waits, consumers, visions, preprocs, infers, decodes, sides, estimates;
   const auto consume = [&](ArmorVisionPacket packet) {
     const auto started = Clock::now();
     waits.push_back(milliseconds(started, packet.completed_at));
     visions.push_back(packet.timing.detect_ms + packet.timing.estimate_ms + packet.timing.pose_wait_ms);
+    preprocs.push_back(packet.timing.detection_stages.preprocess);
+    infers.push_back(packet.timing.detection_stages.infer);
+    decodes.push_back(packet.timing.detection_stages.decode);
+    sides.push_back(packet.timing.detection_stages.side_light);
+    estimates.push_back(packet.timing.estimate_ms);
     auto state = *packet.state;
     context.planning_time = packet.timing.captured_at + std::chrono::milliseconds(10);
     state.timestamp = context.planning_time;
@@ -136,6 +141,9 @@ ReplaySummary replay(const std::vector<cv::Mat>& images, double fps,
   std::sort(waits.begin(), waits.end());
   std::cout << (pipelined ? "pipeline" : "serial") << " fps=" << count * 1000.0 / elapsed
     << " cycle_ms=" << elapsed / count << " vision_ms=" << mean(visions)
+    << " (pre=" << mean(preprocs) << " inf=" << mean(infers)
+    << " dec=" << mean(decodes) << " side=" << mean(sides)
+    << " est=" << mean(estimates) << ")"
     << " consumer_ms=" << mean(consumers) << " wait_p95_ms=" << waits[waits.size() * 95 / 100]
     << " targets=" << result.targets << " valid_plans=" << result.valid_plans
     << " detections=" << result.detections << " hash=" << result.hash << '\n';

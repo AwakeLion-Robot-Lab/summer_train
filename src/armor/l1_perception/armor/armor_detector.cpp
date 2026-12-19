@@ -18,7 +18,6 @@ ArmorDetector::ArmorDetector(
   , decoder_(std::move(config.decoder))
   , finder_config_(std::move(config.finder))
   , preprocess_config_(std::move(config.preprocess))
-  , refiner_(std::move(config.refiner))
 {
   if (armor_backend_ == nullptr || !armor_backend_->ready()) {
     throw std::invalid_argument("ArmorDetector: armor model backend is not loaded");
@@ -70,11 +69,10 @@ std::vector<Light> ArmorDetector::findSideLights(
 
 ArmorFrame ArmorDetector::detectFrame(
   const cv::Mat& image, const std::optional<cv::Rect>& net_roi, ArmorColor color,
-  const std::vector<LightHint>& hints) const
+  const std::vector<LightHint>& hints, const std::function<void()>& on_gpu_running) const
 {
   last_lights_.clear();
   last_timing_ = {};
-  last_refine_stats_ = {};
   if (!ready() || image.empty() || image.type() != CV_8UC3) {
     return {};
   }
@@ -96,11 +94,35 @@ ArmorFrame ArmorDetector::detectFrame(
     const bool cropped = focus.area() > 0 && focus != image_rect;
     const cv::Mat network_input = cropped ? image(focus) : image;
 
-    ImagePreprocessor::runInto(network_input, armor_backend_->inputSpec(),
-                               preprocess_buffer_, preprocess_config_);
+    ImagePreprocessor::runInto(
+      network_input, armor_backend_->inputSpec(), preprocess_buffer_,
+      preprocess_config_, armor_backend_->mutableInputBuffer());
     const auto& preprocessed = preprocess_buffer_;
     last_timing_.preprocess = lap();
-    const InferenceResult armor_result = armor_backend_->infer(preprocessed.input);
+
+    // 侧边灯条剖面搜索只读原图与预测 hints，不依赖网络输出；与 GPU 异步推理
+    // 并行执行可把整段 side_light CPU 耗时隐藏进 GPU 推理窗口。
+    std::vector<Light> overlapped_lights;
+    bool overlapped_side_lights = false;
+    InferenceResult armor_result;
+    if (!hints.empty() || on_gpu_running) {
+      armor_result = armor_backend_->inferWithOverlap(preprocessed.input, [&] {
+        if (on_gpu_running) {
+          on_gpu_running();
+        }
+        if (!hints.empty()) {
+          try {
+            overlapped_lights = findSideLights(image, hints, color);
+          } catch (const std::exception& error) {
+            L6Telemetry::logError("side light search failed", error.what());
+            overlapped_lights.clear();
+          }
+          overlapped_side_lights = true;
+        }
+      });
+    } else {
+      armor_result = armor_backend_->infer(preprocessed.input);
+    }
     last_timing_.infer = lap();
     ArmorFrame frame;
     frame.armors = decoder_.decode(armor_result, preprocessed.transform);
@@ -117,39 +139,83 @@ ArmorFrame ArmorDetector::detectFrame(
       }
     }
 
-    // 先还原到原图坐标，再按 9db3949 的整板 ROI 做传统角点精修。
-    // 精修失败保留网络四点；不改变类别、中心或后端观测接口。
-    last_refine_stats_ = refiner_.refine(image, frame.armors);
-    last_timing_.refine = lap();
-
     frame.inference_valid = true;
-    completeSideLights(image, frame, hints, color);
+    if (overlapped_side_lights) {
+      applySideLightCandidates(frame, std::move(overlapped_lights));
+    } else {
+      completeSideLights(image, frame, hints, color);
+    }
     return frame;
   } catch (const std::exception& error) {
     // 一帧坏图或一次推理失败不该中断主循环，记日志后当这帧没检出。
     L6Telemetry::logError("armor inference failed", error.what());
     last_lights_.clear();
     last_timing_ = {};
-    last_refine_stats_ = {};
     return {};
   }
 }
 
-void ArmorDetector::completeSideLights(
-    const cv::Mat& image, ArmorFrame& frame,
-    const std::vector<LightHint>& hints, ArmorColor color) const
+std::vector<Light> ArmorDetector::searchSideLightCandidates(
+  const cv::Mat& image, const std::vector<LightHint>& hints, ArmorColor color) const
+{
+  if (hints.empty() || image.empty()) {
+    return {};
+  }
+  try {
+    return findSideLights(image, hints, color);
+  } catch (const std::exception& error) {
+    L6Telemetry::logError("side light search failed", error.what());
+    return {};
+  }
+}
+
+void ArmorDetector::applySideLightCandidates(
+  ArmorFrame& frame, std::vector<Light> candidates) const
 {
   last_lights_.clear();
   frame.lights.clear();
-  last_timing_.side_light = 0;
-  if (!frame.inference_valid || hints.empty() || image.empty()) return;
+  last_timing_.side_light = 0.0;
+  if (!frame.inference_valid || candidates.empty()) {
+    return;
+  }
+  const auto started = std::chrono::steady_clock::now();
+  last_lights_ = std::move(candidates);
+  // 已检出装甲板自己的灯条已经作为板的角点进了观测，不能再以侧边灯条的
+  // 身份进一次；不管是不是正在跟踪的那辆车，都不是“侧边”灯条。
+  for (const Light& light : last_lights_) {
+    const bool owned = std::any_of(
+      frame.armors.begin(), frame.armors.end(), [&](const Armor& armor) {
+        return insideArmor(light, armor, finder_config_.armor_margin);
+      });
+    if (!owned) {
+      frame.lights.push_back(light);
+    }
+  }
+  last_timing_.side_light = std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now() - started).count();
+}
+
+void ArmorDetector::completeSideLights(
+  const cv::Mat& image, ArmorFrame& frame,
+  const std::vector<LightHint>& hints, ArmorColor color) const
+{
+  last_lights_.clear();
+  frame.lights.clear();
+  last_timing_.side_light = 0.0;
+  if (!frame.inference_valid || hints.empty() || image.empty()) {
+    return;
+  }
   const auto started = std::chrono::steady_clock::now();
   try {
     last_lights_ = findSideLights(image, hints, color);
     for (const Light& light : last_lights_) {
-      const bool owned = std::any_of(frame.armors.begin(), frame.armors.end(),
-        [&](const Armor& armor) { return insideArmor(light, armor, finder_config_.armor_margin); });
-      if (!owned) frame.lights.push_back(light);
+      const bool owned = std::any_of(
+        frame.armors.begin(), frame.armors.end(), [&](const Armor& armor) {
+          return insideArmor(light, armor, finder_config_.armor_margin);
+        });
+      if (!owned) {
+        frame.lights.push_back(light);
+      }
     }
   } catch (const std::exception& error) {
     L6Telemetry::logError("side light search failed", error.what());

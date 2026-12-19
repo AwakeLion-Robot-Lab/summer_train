@@ -39,7 +39,7 @@ struct CenterAimCandidate {
 };
 
 // 重装锁心等板规划：无论目标转速多少，始终以预测车辆中心正前缘（结合即将撞线装甲板的
-// 旋转半径与独立高度）为瞄准点执行飞行时间固定点迭代；仅当预测命中时刻有装甲板落入
+// 旋转半径与奇偶高度差）为瞄准点执行飞行时间固定点迭代；仅当预测命中时刻有装甲板落入
 // 中心撞线窗口时置位 within_firing_window。
 [[nodiscard]] std::optional<CenterAimCandidate>
 generateCenterAimCandidate(

@@ -15,8 +15,7 @@ TimePoint TrackSlot::holdFrom(double hold) const noexcept
 void TrackSlot::start(const Armor & armor, const EskfTargetConfig & config, TimePoint now)
 {
   target_.reset(armor, config, now);
-  life_.state = TrackState::Detecting;
-  life_.detect_count = 0;
+  life_.start();
   last_update_ = now;
   used_lights_.clear();
 }
@@ -51,8 +50,8 @@ bool TrackSlot::update(
 
 void TrackSlot::step(bool found, TimePoint now, int tracking_thres, double lost_thres)
 {
-  updateFsm(found, life_, tracking_thres, idle(now), lost_thres);
-  if (confirmed() && target_.diverged()) {
+  life_.step(found, tracking_thres, idle(now), lost_thres);
+  if (life_.confirmed() && target_.diverged()) {
     drop();
     L6Telemetry::logWarn("EskfTracker: 目标发散，已复位");
   }
@@ -60,7 +59,7 @@ void TrackSlot::step(bool found, TimePoint now, int tracking_thres, double lost_
 
 void TrackSlot::drop() noexcept
 {
-  life_.reset();
+  life_.drop();
   used_lights_.clear();
 }
 

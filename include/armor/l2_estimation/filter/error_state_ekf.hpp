@@ -11,36 +11,70 @@
 #include <memory>
 #include <vector>
 
-// 误差状态扩展卡尔曼滤波器，状态维数和状态转移由模板参数给定。
-//
-// 与普通 EKF 的区别只有一句话：协方差 P 描述的是误差状态 δ，不是状态 x。状态
-// 拆成流形上的名义状态和切空间里的误差状态，卡尔曼增益算出的是 δ，再由 ⊞ 注入
-// 回名义状态。δ 恒在零附近，旋转碰不到奇异点，而切空间是真正的向量空间，线性
-// 代数都合法。
-//
-// H 用中心差分求，不用 Jet：ObsBase 是类型擦除的虚接口，只认 VectorXd，Jet 流
-// 不过去。逐行拆解见 docs/esekf_uvl_port.md 第 6 节。
 namespace L3Estimation {
 
+/**
+ * @brief 误差状态扩展卡尔曼滤波器，状态维数和状态转移由模板参数给定
+ *
+ * 与普通 EKF 的区别只有一句话：协方差 P 描述的是误差状态 δ，不是状态 x。状态
+ * 拆成流形上的名义状态和切空间里的误差状态，卡尔曼增益算出的是 δ，再由 ⊞ 注入
+ * 回名义状态。δ 恒在零附近，旋转碰不到奇异点，而切空间是真正的向量空间，线性
+ * 代数都合法。
+ *
+ * H 用中心差分求，不用 Jet：ObsBase 是类型擦除的虚接口，只认 VectorXd，Jet 流
+ * 不过去。逐行拆解见 docs/esekf_uvl_port.md 第 6 节。
+ *
+ * @tparam N_X 状态维数
+ * @tparam PredictFunc 状态转移，可调用为 f(const T* x0, T* x1)，T 为 double 和 Jet
+ */
 template <int N_X, class PredictFunc>
 class ErrorStateEkf
 {
 public:
+  /// 状态维方阵
   using MatrixXX = Eigen::Matrix<double, N_X, N_X>;
+
+  /// 状态向量
   using MatrixX1 = Eigen::Matrix<double, N_X, 1>;
+
+  /// 对误差状态求导用的 Jet
   using Jet = ceres::Jet<double, N_X>;
+
+  /// Jet 状态向量
   using JetMatrixX1 = Eigen::Matrix<Jet, N_X, 1>;
 
+  /// 返回过程噪声 Q
   using UpdateQFunc = std::function<MatrixXX()>;
+
+  /// ⊞ 的 double 版：inject(δ, x̌) 原地把 x̌ 改成 x̌ ⊞ δ
   using InjectFunc = std::function<void(const MatrixX1 &, MatrixX1 &)>;
+
+  /// ⊞ 的 Jet 版
   using InjectJetFunc = std::function<void(const JetMatrixX1 &, JetMatrixX1 &)>;
+
+  /// ⊟ 的 Jet 版：box_minus(x̌, x, δ) 输出 δ = x ⊟ x̌
   using BoxMinusJetFunc =
     std::function<void(const JetMatrixX1 &, const JetMatrixX1 &, JetMatrixX1 &)>;
 
+  /**
+   * @brief 空滤波器，使用前需设置各个函数
+   */
   ErrorStateEkf() = default;
 
-  // inject 要传泛型可调用体：它同时被 double 和 Jet 实例化，前者用于注入更新
-  // 和求 H，后者用于求 F。box_minus 只在求 F 时用到，只实例化 Jet 版。
+  /**
+   * @brief 用状态转移、过程噪声、⊞/⊟ 和初始协方差构造
+   *
+   * inject 要传泛型可调用体：它同时被 double 和 Jet 实例化，前者用于注入更新
+   * 和求 H，后者用于求 F。box_minus 只在求 F 时用到，只实例化 Jet 版。
+   *
+   * @tparam Inject 泛型 ⊞ 可调用体
+   * @tparam BoxMinus 泛型 ⊟ 可调用体
+   * @param f 状态转移
+   * @param update_q 每次预测时取过程噪声 Q
+   * @param inject ⊞
+   * @param box_minus ⊟
+   * @param p0 初始误差状态协方差
+   */
   template <class Inject, class BoxMinus>
   ErrorStateEkf(
     const PredictFunc & f, const UpdateQFunc & update_q, const Inject & inject,
@@ -51,12 +85,35 @@ public:
     setBoxMinus(box_minus);
   }
 
+  /**
+   * @brief 直接设置名义状态，不动协方差
+   * @param x0 名义状态
+   */
   void setState(const MatrixX1 & x0) noexcept { x_nominal_ = x0; }
 
+  /**
+   * @brief 替换过程噪声函数
+   * @param update_q 每次预测时取过程噪声 Q
+   */
   void setUpdateQ(const UpdateQFunc & update_q) { update_Q_ = update_q; }
+
+  /**
+   * @brief 替换状态转移，例如每帧换成新的 dt
+   * @param f 状态转移
+   */
   void setPredictFunc(const PredictFunc & f) { f_ = f; }
+
+  /**
+   * @brief 设置迭代更新的高斯牛顿步数
+   * @param n 步数，小于 1 时按 1
+   */
   void setIterationNum(int n) { iteration_num_ = std::max(1, n); }
 
+  /**
+   * @brief 设置 ⊞，同时实例化 double 和 Jet 两个版本
+   * @tparam Inject 泛型 ⊞ 可调用体
+   * @param inject ⊞
+   */
   template <class Inject>
   void setInject(const Inject & inject)
   {
@@ -64,24 +121,42 @@ public:
     inject_state_jet_ = inject;
   }
 
+  /**
+   * @brief 设置 ⊟，只实例化 Jet 版本
+   * @tparam BoxMinus 泛型 ⊟ 可调用体
+   * @param box_minus ⊟
+   */
   template <class BoxMinus>
   void setBoxMinus(const BoxMinus & box_minus)
   {
     box_minus_state_jet_ = box_minus;
   }
 
+  /**
+   * @brief 名义状态
+   * @return 名义状态
+   */
   const MatrixX1 & state() const noexcept { return x_nominal_; }
+
+  /**
+   * @brief 误差状态协方差 P
+   * @return P
+   */
   const MatrixXX & covariance() const noexcept { return P_delta_; }
 
-  // 预测步：名义状态按 x̌⁺ = f(x̌) 推进，再用 Jet 求 F 并传播 P。
-  //
-  // F 是 ∂δ⁺/∂δ，而 δ 与 δ⁺ 住在不同点的切空间里，不能直接对状态求导，要绕
-  // 这条链：
-  //
-  //   δ ──⊞──▶ x̌ ⊞ δ ──f──▶ f(x̌ ⊞ δ) ──⊟──▶ δ⁺
-  //
-  // 把 δ 播种成单位阵推过去，出口每一行的导数就是 F。链式法则由 Jet 完成，
-  // ∂⊞/∂δ、∂f/∂x、∂⊟/∂x 三段自动相乘，右雅可比就是这样被吸收掉的，不用显式算。
+  /**
+   * @brief 预测步：名义状态按 x̌⁺ = f(x̌) 推进，再用 Jet 求 F 并传播 P
+   *
+   * F 是 ∂δ⁺/∂δ，而 δ 与 δ⁺ 住在不同点的切空间里，不能直接对状态求导，要绕
+   * 这条链：
+   *
+   *   δ ──⊞──▶ x̌ ⊞ δ ──f──▶ f(x̌ ⊞ δ) ──⊟──▶ δ⁺
+   *
+   * 把 δ 播种成单位阵推过去，出口每一行的导数就是 F。链式法则由 Jet 完成，
+   * ∂⊞/∂δ、∂f/∂x、∂⊟/∂x 三段自动相乘，右雅可比就是这样被吸收掉的，不用显式算。
+   *
+   * @return 预测后的名义状态
+   */
   MatrixX1 predict() noexcept
   {
     const MatrixX1 x_prev = x_nominal_;
@@ -121,65 +196,168 @@ public:
     return x_nominal_;
   }
 
-  // 一个观测的类型擦除接口：给出观测维数、预测值和残差。它只认 VectorXd，
-  // Jet 流不过去，所以 updateMulti 用中心差分求 H。
+  /**
+   * @brief 一个观测的类型擦除接口：给出观测维数、预测值和残差
+   *
+   * 它只认 VectorXd，Jet 流不过去，所以 updateMulti 用中心差分求 H。
+   */
   struct ObsBase
   {
     virtual ~ObsBase() = default;
+
+    /**
+     * @brief 观测维数
+     * @return 维数
+     */
     virtual int dim() const = 0;
+
+    /**
+     * @brief 观测函数 z_pred = h(x)
+     * @param x 状态
+     * @param z_pred 输出的预测观测
+     */
     virtual void predict(const Eigen::VectorXd & x, Eigen::VectorXd & z_pred) const = 0;
+
+    /**
+     * @brief 残差与观测噪声
+     * @param z_pred 预测观测
+     * @param residual 输出的残差 z ⊟ z_pred
+     * @param r 输出的观测噪声协方差 R
+     */
     virtual void residualAndR(
       const Eigen::VectorXd & z_pred, Eigen::VectorXd & residual,
       Eigen::MatrixXd & r) const = 0;
+
+    /**
+     * @brief 在给定名义点与中心差分扰动点上直接写入残差、R 和雅可比块
+     *
+     * 将定长观测求值、残差计算与差分放进同一虚函数调用，消除循环内 4*N_X 次
+     * 虚派发、堆分配和重复的 update_R(z) 计算；数值运算与逐点调用完全等价。
+     */
+    virtual void linearizeAt(
+      const MatrixX1 & nominal,
+      const std::array<MatrixX1, N_X> & plus,
+      const std::array<MatrixX1, N_X> & minus,
+      double eps,
+      bool compute_r,
+      Eigen::Ref<Eigen::VectorXd> residual,
+      Eigen::Ref<Eigen::MatrixXd> r_cov,
+      Eigen::Ref<Eigen::MatrixXd> h_block) const = 0;
   };
 
+  /**
+   * @brief ObsBase 的定长实现，由 makeObs 构造
+   * @tparam N_Z 观测维数
+   * @tparam MeasureFunc 观测函数，可调用为 h(const double* x, double* z)
+   * @tparam UpdateRFunc 由观测值给出 R，可调用为 R(z)
+   * @tparam ResidualFunc 残差，可调用为 res(z_pred, z)
+   */
   template <int N_Z, class MeasureFunc, class UpdateRFunc, class ResidualFunc>
   struct ObsImpl : public ObsBase
   {
+    /// 观测向量
     using MatrixZ1 = Eigen::Matrix<double, N_Z, 1>;
 
+    /// 实际观测
     MatrixZ1 z;
+
+    /// 观测函数
     MeasureFunc h;
+
+    /// 观测噪声
     UpdateRFunc update_R;
+
+    /// 残差
     ResidualFunc residual_func;
 
+    /**
+     * @brief 保存观测值与三个函数
+     * @param z_in 实际观测
+     * @param h_in 观测函数
+     * @param r_in 观测噪声
+     * @param res_in 残差
+     */
     ObsImpl(const MatrixZ1 & z_in, MeasureFunc h_in, UpdateRFunc r_in, ResidualFunc res_in)
     : z(z_in), h(std::move(h_in)), update_R(std::move(r_in)), residual_func(std::move(res_in))
     {
     }
 
+    /**
+     * @brief 观测维数
+     * @return N_Z
+     */
     int dim() const override { return N_Z; }
 
+    /**
+     * @brief 观测函数 z_pred = h(x)
+     * @param x 状态，长度 N_X
+     * @param z_pred 输出的预测观测，长度 N_Z
+     */
     void predict(const Eigen::VectorXd & x, Eigen::VectorXd & z_pred) const override
     {
       assert(x.size() == N_X);
-      std::array<double, N_X> x_data;
-      for (int i = 0; i < N_X; ++i) {
-        x_data[i] = x[i];
-      }
-      std::array<double, N_Z> z_data;
-      h(x_data.data(), z_data.data());
-
       z_pred.resize(N_Z);
-      for (int i = 0; i < N_Z; ++i) {
-        z_pred[i] = z_data[i];
-      }
+      h(x.data(), z_pred.data());
     }
 
+    /**
+     * @brief 残差与观测噪声
+     * @param z_pred 预测观测，长度 N_Z
+     * @param residual 输出的残差
+     * @param r 输出的观测噪声协方差 R
+     */
     void residualAndR(
       const Eigen::VectorXd & z_pred, Eigen::VectorXd & residual,
       Eigen::MatrixXd & r) const override
     {
       assert(z_pred.size() == N_Z);
-      MatrixZ1 z_pred_fixed;
-      for (int i = 0; i < N_Z; ++i) {
-        z_pred_fixed[i] = z_pred[i];
-      }
+      const MatrixZ1 z_pred_fixed = z_pred;
       residual = residual_func(z_pred_fixed, z);
       r = update_R(z);
     }
+
+    void linearizeAt(
+      const MatrixX1 & nominal,
+      const std::array<MatrixX1, N_X> & plus,
+      const std::array<MatrixX1, N_X> & minus,
+      double eps,
+      bool compute_r,
+      Eigen::Ref<Eigen::VectorXd> residual,
+      Eigen::Ref<Eigen::MatrixXd> r_cov,
+      Eigen::Ref<Eigen::MatrixXd> h_block) const override
+    {
+      MatrixZ1 z_pred;
+      h(nominal.data(), z_pred.data());
+      residual = residual_func(z_pred, z);
+      if (compute_r) {
+        r_cov = update_R(z);
+      }
+
+      const double two_eps = 2.0 * eps;
+      for (int i = 0; i < N_X; ++i) {
+        MatrixZ1 z_plus;
+        MatrixZ1 z_minus;
+        h(plus[i].data(), z_plus.data());
+        h(minus[i].data(), z_minus.data());
+        const MatrixZ1 residual_plus = residual_func(z_plus, z);
+        const MatrixZ1 residual_minus = residual_func(z_minus, z);
+        h_block.col(i) = -(residual_plus - residual_minus) / two_eps;
+      }
+    }
   };
 
+  /**
+   * @brief 构造一个类型擦除的观测块
+   * @tparam N_Z 观测维数
+   * @tparam MeasureFunc 观测函数类型
+   * @tparam UpdateRFunc 观测噪声函数类型
+   * @tparam ResidualFunc 残差函数类型
+   * @param z 实际观测
+   * @param h 观测函数
+   * @param r 由观测值给出 R
+   * @param res 残差
+   * @return 观测块
+   */
   template <int N_Z, class MeasureFunc, class UpdateRFunc, class ResidualFunc>
   static std::shared_ptr<ObsBase> makeObs(
     const Eigen::Matrix<double, N_Z, 1> & z, MeasureFunc && h, UpdateRFunc && r,
@@ -192,11 +370,18 @@ public:
       std::forward<ResidualFunc>(res));
   }
 
-  // 多观测迭代更新：把本帧所有观测垂直拼成一个大的 [H; residual; R]，迭代
-  // iteration_num 轮高斯牛顿，最后用 Joseph 形式更新 P 并把 δ 注入名义状态。
-  //
-  // R 是块对角，所以信息严格相加：P₊⁻¹ = P₋⁻¹ + Σ Hₖᵀ Rₖ⁻¹ Hₖ。一块完整装甲板
-  // 拆成两条灯条共 8 行，每条独立灯条再加 4 行。
+  /**
+   * @brief 多观测迭代更新
+   *
+   * 把本帧所有观测垂直拼成一个大的 [H; residual; R]，迭代 iteration_num 轮高斯
+   * 牛顿，最后用 Joseph 形式更新 P 并把 δ 注入名义状态。
+   *
+   * R 是块对角，所以信息严格相加：P₊⁻¹ = P₋⁻¹ + Σ Hₖᵀ Rₖ⁻¹ Hₖ。一块完整装甲板
+   * 拆成两条灯条共 8 行，每条独立灯条再加 4 行。
+   *
+   * @param obs_list 本帧的全部观测块
+   * @return 更新后的名义状态；观测总维数为 0 时不更新
+   */
   MatrixX1 updateMulti(const std::vector<std::shared_ptr<ObsBase>> & obs_list) noexcept
   {
     int total_dim = 0;
@@ -215,38 +400,39 @@ public:
     MatrixX1 delta_iter = MatrixX1::Zero();
     MatrixXX p_iter = P_delta_;  // 迭代中不更新
     Eigen::MatrixXd k_matrix(N_X, total_dim);
+    Eigen::MatrixXd hp(total_dim, N_X);
+    Eigen::MatrixXd s_matrix(total_dim, total_dim);
+    Eigen::VectorXd rhs(total_dim);
+    Eigen::LDLT<Eigen::MatrixXd> ldlt(total_dim);
     LinearizationStates states;
-    LinearizationWorkspace workspace;
-    Eigen::VectorXd rk;
-    Eigen::MatrixXd rk_cov;
-    Eigen::MatrixXd hk;
 
     for (int iter = 0; iter < iteration_num_; ++iter) {
-      // 每轮在当前迭代点 x̌ ⊞ δ_iter 重新线性化。
+      // 扰动点只依赖当前迭代状态，同一轮的所有观测共享一次 prepareLinearization。
       prepareLinearization(delta_iter, states);
       int offset = 0;
+      const bool fill_r = (iter == 0);
       for (const auto & obs : obs_list) {
         const int d = obs->dim();
-
-        linearize(*obs, states, workspace, rk, rk_cov, hk);
-
-        h_matrix.block(offset, 0, d, N_X) = hk;
-        residual.segment(offset, d) = rk;
-        r_matrix.block(offset, offset, d, d) = rk_cov;
+        obs->linearizeAt(
+          states.nominal, states.plus, states.minus, kDifferenceStep, fill_r,
+          residual.segment(offset, d),
+          r_matrix.block(offset, offset, d, d),
+          h_matrix.block(offset, 0, d, N_X));
         offset += d;
       }
 
-      const Eigen::MatrixXd s_matrix =
-        h_matrix * p_iter * h_matrix.transpose() + r_matrix;
+      // p_iter 对称，因此 hp = H·P = (P·Hᵀ)ᵀ；同时保持 (H·P)·Hᵀ 左结合顺序。
+      hp.noalias() = h_matrix * p_iter;
+      s_matrix.noalias() = hp * h_matrix.transpose();
+      s_matrix += r_matrix;
       // 创新量只在第 0 轮记：这一轮在先验点线性化，r 和 S 才是卡方检验要的
       // 那一对。后面几轮的残差已被迭代压缩，拿它算 NIS 会系统性偏小。
       if (iter == 0) {
         last_residual_ = residual;
         last_innovation_covariance_ = s_matrix;
       }
-      const auto ldlt = s_matrix.ldlt();
-      const Eigen::MatrixXd pht = p_iter * h_matrix.transpose();
-      k_matrix = ldlt.solve(pht.transpose()).transpose();  // K = P Hᵀ S⁻¹
+      ldlt.compute(s_matrix);
+      k_matrix.noalias() = ldlt.solve(hp).transpose();  // K = P Hᵀ S⁻¹
 
       // 教科书形式（Bell & Cathey）：每轮把 δ 重新锚回先验，迭代才真正是在同一
       // 个 MAP 目标上做高斯牛顿，而不是把先验项反复计入。
@@ -254,7 +440,8 @@ public:
       // 不要改回累加式 δ ← δ + K·r：两者差 (I − KH)·δ，迭代次数一多偏差复利放大，
       // 3m_run_fast 上迭代次数从 1 升到 5，车心帧间跳变的 p99 从 0.126 m 单调恶化
       // 到 0.326 m。详见 docs/iterated_ekf.md。
-      delta_iter = k_matrix * (residual + h_matrix * delta_iter);
+      rhs.noalias() = residual + h_matrix * delta_iter;
+      delta_iter.noalias() = k_matrix * rhs;
     }
 
     inject_state_(delta_iter, x_nominal_);
@@ -262,30 +449,47 @@ public:
     // Joseph 形式，对任意 K 都保持半正定。迭代 EKF 用的是最后一轮的 K，本来
     // 就不是最优增益，所以这里不是可选优化而是必需。
     const MatrixXX identity = MatrixXX::Identity();
-    const Eigen::MatrixXd ikh = identity - k_matrix * h_matrix;
-    P_delta_ = ikh * p_iter * ikh.transpose() +
-               k_matrix * r_matrix * k_matrix.transpose();
+    const MatrixXX ikh = identity - k_matrix * h_matrix;
+    P_delta_.noalias() = ikh * p_iter * ikh.transpose();
+    P_delta_.noalias() += k_matrix * r_matrix * k_matrix.transpose();
     P_delta_ = 0.5 * (P_delta_ + P_delta_.transpose());
 
     return x_nominal_;
   }
 
-  // 单个观测在当前先验点上的创新量 r 和协方差 S = H·P·Hᵀ + R，不改任何状态。
-  // 给关联门限算马氏距离用，调用前应已 predict 到观测时刻。
+  /**
+   * @brief 单个观测在当前先验点上的创新量 r 和协方差 S = H·P·Hᵀ + R，不改任何状态
+   *
+   * 给关联门限算马氏距离用，调用前应已 predict 到观测时刻。
+   *
+   * @param obs 观测块
+   * @param residual 输出的创新量 r
+   * @param covariance 输出的创新协方差 S
+   */
   void innovation(
     const ObsBase & obs, Eigen::VectorXd & residual, Eigen::MatrixXd & covariance) const
   {
-    Eigen::MatrixXd r_cov;
-    Eigen::MatrixXd h;
+    const int d = obs.dim();
+    residual.resize(d);
+    Eigen::MatrixXd r_cov(d, d);
+    Eigen::MatrixXd h(d, N_X);
     LinearizationStates states;
-    LinearizationWorkspace workspace;
     prepareLinearization(MatrixX1::Zero(), states);
-    linearize(obs, states, workspace, residual, r_cov, h);
+    obs.linearizeAt(
+      states.nominal, states.plus, states.minus, kDifferenceStep, true, residual, r_cov, h);
     covariance = h * P_delta_ * h.transpose() + r_cov;
   }
 
-  // 最近一次更新在先验点上的创新量和它的协方差，供 NIS 记账与遥测读取。
+  /**
+   * @brief 最近一次更新在先验点上的创新量，供 NIS 记账与遥测读取
+   * @return 拼接后的创新量
+   */
   const Eigen::VectorXd & lastResidual() const noexcept { return last_residual_; }
+
+  /**
+   * @brief 最近一次更新在先验点上的创新协方差 S
+   * @return S
+   */
   const Eigen::MatrixXd & lastInnovCov() const noexcept
   {
     return last_innovation_covariance_;
@@ -294,72 +498,65 @@ public:
 private:
   static constexpr double kDifferenceStep = 1e-6;
 
-  struct LinearizationStates {
-    Eigen::VectorXd nominal;
-    std::array<Eigen::VectorXd, N_X> plus;
-    std::array<Eigen::VectorXd, N_X> minus;
-  };
-
-  struct LinearizationWorkspace {
-    Eigen::VectorXd predicted, plus, minus, residual_plus, residual_minus;
-    Eigen::MatrixXd ignored_covariance;
-  };
-
-  void prepareLinearization(const MatrixX1& delta, LinearizationStates& states) const
+  struct LinearizationStates
   {
-    MatrixX1 state = x_nominal_;
-    inject_state_(delta, state);
-    states.nominal = state;
-    // 扰动只依赖当前迭代状态，同一轮的所有观测共用这些结果。
+    MatrixX1 nominal;
+    std::array<MatrixX1, N_X> plus;
+    std::array<MatrixX1, N_X> minus;
+  };
+
+  /**
+   * @brief 一次性计算当前线性化点及其 2*N_X 个切空间中心差分扰动状态
+   *
+   * 扰动加在 δ 上再 ⊞ 进去，求出的才是 ∂z/∂δ，与 P 同一坐标系；
+   * 同一轮高斯牛顿中的所有观测块共享这组扰动状态，无需逐观测重复注入。
+   */
+  void prepareLinearization(const MatrixX1 & delta, LinearizationStates & states) const
+  {
+    states.nominal = x_nominal_;
+    inject_state_(delta, states.nominal);
     for (int i = 0; i < N_X; ++i) {
-      MatrixX1 delta_plus = delta, delta_minus = delta;
+      MatrixX1 delta_plus = delta;
+      MatrixX1 delta_minus = delta;
       delta_plus[i] += kDifferenceStep;
       delta_minus[i] -= kDifferenceStep;
-      state = x_nominal_;
-      inject_state_(delta_plus, state);
-      states.plus[i] = state;
-      state = x_nominal_;
-      inject_state_(delta_minus, state);
-      states.minus[i] = state;
+
+      states.plus[i] = x_nominal_;
+      inject_state_(delta_plus, states.plus[i]);
+
+      states.minus[i] = x_nominal_;
+      inject_state_(delta_minus, states.minus[i]);
     }
   }
 
-  // 在 x̌ ⊞ delta 处求一个观测的残差、R 和 H。H 用中心差分，三处关键：
-  //   扰动加在 δ 上再 ⊞ 进去，求出的才是 ∂z/∂δ，与 P 同一坐标系；
-  //   差的是 residual 而不是 z_pred，观测若带角度这类缠绕分量，归一化才进得到
-  //   导数里，否则预测值分居 ±π 两侧时会差出一个 2π 的假梯度；
-  //   末尾取负，因为 r = z - ẑ，所以 -∂r/∂δ = ∂ẑ/∂δ = H。
-  void linearize(
-    const ObsBase & obs, const LinearizationStates & states,
-    LinearizationWorkspace & workspace, Eigen::VectorXd & residual,
-    Eigen::MatrixXd & r_cov, Eigen::MatrixXd & h) const
-  {
-    obs.predict(states.nominal, workspace.predicted);
-    obs.residualAndR(workspace.predicted, residual, r_cov);
-
-    h.resize(obs.dim(), N_X);
-    for (int i = 0; i < N_X; ++i) {
-      obs.predict(states.plus[i], workspace.plus);
-      obs.predict(states.minus[i], workspace.minus);
-      obs.residualAndR(workspace.plus, workspace.residual_plus, workspace.ignored_covariance);
-      obs.residualAndR(workspace.minus, workspace.residual_minus, workspace.ignored_covariance);
-
-      h.col(i) = -(workspace.residual_plus - workspace.residual_minus) / (2.0 * kDifferenceStep);
-    }
-  }
-
+  /// 状态转移
   PredictFunc f_{};
+
+  /// 过程噪声
   UpdateQFunc update_Q_{};
+
+  /// ⊞，double 版
   InjectFunc inject_state_{};
+
+  /// ⊞，Jet 版
   InjectJetFunc inject_state_jet_{};
+
+  /// ⊟，Jet 版
   BoxMinusJetFunc box_minus_state_jet_{};
 
+  /// 名义状态
   MatrixX1 x_nominal_{MatrixX1::Zero()};
+
+  /// 误差状态协方差
   MatrixXX P_delta_{MatrixXX::Identity()};
 
+  /// 最近一次更新在先验点上的创新量
   Eigen::VectorXd last_residual_{};
+
+  /// 最近一次更新在先验点上的创新协方差
   Eigen::MatrixXd last_innovation_covariance_{};
 
+  /// 迭代更新的高斯牛顿步数
   int iteration_num_{1};
 };
 

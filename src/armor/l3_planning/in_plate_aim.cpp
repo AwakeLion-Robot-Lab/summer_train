@@ -48,7 +48,13 @@ Eigen::Vector2d movementLimits(
     const bool second = target.armor_count == 4 && armor.armor_id % 2 != 0;
     jacobian.col(second ? VM::idx::LOG_R2 : VM::idx::LOG_R1) =
       rotation * Eigen::Vector3d{local.x(), local.y(), 0.0};
-    const int height_index = VM::armorHeightIndex(armor.armor_id,target.armor_count,filter.name);
+    int height_index = -1;
+    if (filter.name == L3Estimation::ArmorName::Outpost || target.armor_count == 3) {
+      if (armor.armor_id == 1) height_index = VM::idx::OUTPOST_DZ1;
+      else if (armor.armor_id == 2) height_index = VM::idx::OUTPOST_DZ2;
+    } else if (target.armor_count == 4 && (armor.armor_id % 2 != 0)) {
+      height_index = VM::idx::HEIGHT;
+    }
     if (height_index >= 0) jacobian.col(height_index) = rotation.col(2);
     position_covariance = jacobian * filter.covariance() * jacobian.transpose();
   } else {
@@ -57,9 +63,8 @@ Eigen::Vector2d movementLimits(
     shape_variance = std::max(0.0, covariance(L3Estimation::RADIUS, L3Estimation::RADIUS))
       + std::max(0.0, covariance(L3Estimation::RADIUS_OFFSET, L3Estimation::RADIUS_OFFSET))
       + radius * radius * std::max(0.0, covariance(L3Estimation::YAW, L3Estimation::YAW));
-    if (target.armor_count == 4 && armor.armor_id > 0) {
-      const int height_index = L3Estimation::HEIGHT_OFFSET + armor.armor_id - 1;
-      shape_variance += std::max(0.0,covariance(height_index,height_index));
+    if (target.armor_count == 4 && (armor.armor_id % 2 != 0)) {
+      shape_variance += std::max(0.0, covariance(L3Estimation::HEIGHT_OFFSET, L3Estimation::HEIGHT_OFFSET));
     }
   }
   const Eigen::Vector3d normal = armor.rotation_world.col(0);

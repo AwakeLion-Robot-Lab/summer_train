@@ -71,10 +71,10 @@ class PerformanceWindow {
 public:
   std::optional<nlohmann::json> add(const FrameTiming& timing, bool feedback) {
     const auto& detection = timing.detection_stages;
-    const std::array<double, 15> values{
+    const std::array<double, 14> values{
       timing.camera_read_ms, timing.main_wait_ms, timing.result_wait_ms,
       timing.pose_wait_ms, timing.detect_ms, timing.estimate_ms, timing.plan_control_ms,
-      detection.preprocess, detection.infer, detection.decode, detection.refine,
+      detection.preprocess, detection.infer, detection.decode,
       detection.side_light, timing.draw_ms, timing.display_ms, timing.loop_ms};
     for (std::size_t i = 0; i < values.size(); ++i) samples_[i].push_back(values[i]);
     feedback_frames_ += feedback;
@@ -84,10 +84,10 @@ public:
     const auto count = samples_.front().size();
     nlohmann::json report{{"frames", count}, {"seconds", elapsed},
       {"fps", count / elapsed}, {"feedback_frames", feedback_frames_}};
-    constexpr std::array<const char*, 15> names{
+    constexpr std::array<const char*, 14> names{
       "camera_read_ms", "main_wait_ms", "result_age_ms", "pose_wait_ms",
       "detect_ms", "estimate_ms", "plan_control_ms", "preprocess_ms", "infer_ms",
-      "decode_ms", "refine_ms", "side_light_ms", "draw_ms", "display_ms", "loop_ms"};
+      "decode_ms", "side_light_ms", "draw_ms", "display_ms", "loop_ms"};
     for (std::size_t i = 0; i < samples_.size(); ++i) {
       auto& values = samples_[i];
       double sum = 0;
@@ -103,7 +103,7 @@ public:
   }
 private:
   Clock::time_point started_{Clock::now()};
-  std::array<std::vector<double>, 15> samples_;
+  std::array<std::vector<double>, 14> samples_;
   std::size_t feedback_frames_{0};
 };
 
@@ -142,7 +142,6 @@ nlohmann::json pipelineTiming(const FrameTiming& timing,
   data["preprocess_ms"] = timing.detection_stages.preprocess;
   data["infer_ms"] = timing.detection_stages.infer;
   data["decode_ms"] = timing.detection_stages.decode;
-  data["refine_ms"] = timing.detection_stages.refine;
   data["side_light_ms"] = timing.detection_stages.side_light;
   if (timing.queued_at != Clock::time_point{}) {
     data["image_to_queue_ms"] = milliseconds(timing.queued_at, timing.captured_at);
@@ -222,6 +221,7 @@ void processArmorVision(ArmorVisionPacket& packet,
     packet.completed_at = Clock::now();
     return;
   }
+  const auto enemy_color = enemyArmorColor(state->enemy_color);
   // Lost 时没有跟踪 ROI/侧灯条，整图检测与姿态无关，可以先执行。
   // 活跃跟踪只有通过新鲜度/转速门限时才提前检测；最后仍用曝光姿态更新。
   const bool detect_before_pose = !tracker || !tracker->ready() ||
@@ -246,7 +246,9 @@ void processArmorVision(ArmorVisionPacket& packet,
       frame_timing.pose_overlap = true;
     }
   }
+  bool pose_resolved = false;
   const auto resolve_pose = [&] {
+    if (pose_resolved) return;
     const auto started = Clock::now();
     if (!poseHistoryCovers(serial, timestamp) &&
         !serial.waitPoseUntil(timestamp, pose_deadline)) {
@@ -259,50 +261,113 @@ void processArmorVision(ArmorVisionPacket& packet,
         frame_timing.pose_predicted = true;
         frame_timing.pose_predict_lead_ms = predicted->lead_seconds * 1e3;
         image_pose = predicted->rotation;
+        pose_resolved = true;
         return;
       }
     }
     image_pose = serial.gimbalPoseAt(timestamp);
+    pose_resolved = true;
   };
+  std::vector<L2Perception::LightHint> light_hints;
   const auto prepare_pose = [&] {
     resolve_pose();
     if (detect_before_pose || frame_timing.pose_overlap) return;
+    light_hints = tracker->lightHints(image_pose, timestamp);
     net_roi = tracker->netFocusRoi(
       image_pose, timestamp, frame.size(), armor_detector.net_aspect_ratio());
   };
-  const auto detect = [&](const std::optional<cv::Rect>& roi) {
+  const auto detect = [&](const std::optional<cv::Rect>& roi,
+                          const std::vector<L2Perception::LightHint>& hints,
+                          const std::function<void()>& on_gpu_running = {}) {
     const auto started = Clock::now();
-    auto result = armor_detector.detectFrame(frame, roi);
+    auto result = armor_detector.detectFrame(
+      frame, roi, enemy_color, hints, on_gpu_running);
     frame_timing.detect_ms += milliseconds(Clock::now(), started);
     ++frame_timing.detection_passes;
     const auto stages = armor_detector.lastTiming();
     frame_timing.detection_stages.preprocess += stages.preprocess;
     frame_timing.detection_stages.infer += stages.infer;
     frame_timing.detection_stages.decode += stages.decode;
-    frame_timing.detection_stages.refine += stages.refine;
     frame_timing.detection_stages.side_light += stages.side_light;
     return result;
   };
+  bool overlap_prepared = false;
+  cv::Rect aligned_roi;
+  bool roi_miss = false;
+  bool side_candidates_ready = false;
+  std::vector<L2Perception::Light> overlapped_side_candidates;
+  std::function<void()> on_overlap_gpu_running;
+  if (frame_timing.pose_overlap) {
+    on_overlap_gpu_running = [&] {
+      // 在 GPU 异步推理窗口内尽量提前收齐曝光姿态并预搜侧边灯条；
+      // 最多占 5 ms，避免串口迟到或超时把 GPU 解码拖慢、污染 infer_ms。
+      const auto overlap_deadline =
+        std::min(pose_deadline, Clock::now() + std::chrono::milliseconds(5));
+      if (!poseHistoryCovers(serial, timestamp)) {
+        (void)serial.waitPoseUntil(timestamp, overlap_deadline);
+      }
+      if (!poseHistoryCovers(serial, timestamp)) {
+        return;
+      }
+      image_pose = serial.gimbalPoseAt(timestamp);
+      pose_resolved = true;
+      light_hints = tracker->lightHints(image_pose, timestamp);
+      aligned_roi = tracker->netFocusRoi(
+        image_pose, timestamp, frame.size(), armor_detector.net_aspect_ratio());
+      roi_miss = !runtime::coversPoseRoi(*net_roi, aligned_roi);
+      overlap_prepared = true;
+      if (!roi_miss && !light_hints.empty()) {
+        overlapped_side_candidates = armor_detector.searchSideLightCandidates(
+          frame, light_hints, enemy_color);
+        side_candidates_ready = true;
+      }
+    };
+  }
   auto& perception = packet.perception;
   perception = runtime::detectWithPose(
-      !detect_before_pose && !frame_timing.pose_overlap, prepare_pose, [&] { return detect(net_roi); });
+      !detect_before_pose && !frame_timing.pose_overlap, prepare_pose,
+      [&] { return detect(net_roi, light_hints, on_overlap_gpu_running); });
   const auto has_enemy = [&](const auto& armors) {
     return std::any_of(armors.begin(), armors.end(), [&](const auto& armor) {
       return isEnemyArmor(armor.color, state->enemy_color);
     });
   };
   if (frame_timing.pose_overlap) {
-    const auto aligned_roi = tracker->netFocusRoi(
-      image_pose, timestamp, frame.size(), armor_detector.net_aspect_ratio());
+    if (!overlap_prepared) {
+      light_hints = tracker->lightHints(image_pose, timestamp);
+      aligned_roi = tracker->netFocusRoi(
+        image_pose, timestamp, frame.size(), armor_detector.net_aspect_ratio());
+      roi_miss = !runtime::coversPoseRoi(*net_roi, aligned_roi);
+    }
     // Validate the entire original ROI, not just detected corners (a missed plate
     // has no corners to check). No recursion: at most one corrected inference.
-    const bool roi_miss = !runtime::coversPoseRoi(*net_roi, aligned_roi);
     const bool empty_pass = !has_enemy(perception.armors);
     const bool need_repair = roi_miss || (empty_pass && *net_roi != aligned_roi);
     frame_timing.pose_roi_repair = need_repair;
     if (need_repair) {
       net_roi = aligned_roi;
-      perception = detect(net_roi);
+      if (side_candidates_ready) {
+        perception = detect(net_roi, {});
+        armor_detector.applySideLightCandidates(
+          perception, std::move(overlapped_side_candidates));
+        const double side_ms = armor_detector.lastTiming().side_light;
+        frame_timing.detect_ms += side_ms;
+        frame_timing.detection_stages.side_light += side_ms;
+      } else {
+        perception = detect(net_roi, light_hints);
+      }
+    } else if (side_candidates_ready) {
+      armor_detector.applySideLightCandidates(
+        perception, std::move(overlapped_side_candidates));
+      const double side_ms = armor_detector.lastTiming().side_light;
+      frame_timing.detect_ms += side_ms;
+      frame_timing.detection_stages.side_light += side_ms;
+    } else if (!light_hints.empty()) {
+      armor_detector.completeSideLights(
+        frame, perception, light_hints, enemy_color);
+      const double side_ms = armor_detector.lastTiming().side_light;
+      frame_timing.detect_ms += side_ms;
+      frame_timing.detection_stages.side_light += side_ms;
     }
     // 仅在几何越界或回退 aligned_roi 找回敌方板时记作预估失败，避免真实遮挡误触发冷却。
     const bool provisional_failed = roi_miss || (need_repair && has_enemy(perception.armors));
@@ -319,19 +384,10 @@ void processArmorVision(ArmorVisionPacket& packet,
       const cv::Rect image_rect(0, 0, frame.cols, frame.rows);
       const cv::Rect first_roi = net_roi ? (*net_roi & image_rect) : image_rect;
       if ((*init_roi & image_rect) != first_roi) {
-        auto refined = detect(*init_roi);
+        auto refined = detect(*init_roi, {});
         if (has_enemy(refined.armors)) perception = std::move(refined);
       }
     }
-  }
-  // Defer pose-dependent side searches until the final inference is chosen.
-  // Deduplicate against ALL classes/colors before filtering the enemy plates.
-  if (tracker && tracker->ready()) {
-    const auto started = Clock::now();
-    armor_detector.completeSideLights(frame, perception,
-      tracker->lightHints(image_pose, timestamp), enemyArmorColor(state->enemy_color));
-    frame_timing.detect_ms += milliseconds(Clock::now(), started);
-    frame_timing.detection_stages.side_light += armor_detector.lastTiming().side_light;
   }
   std::erase_if(perception.armors, [&](const auto& armor) {
     return !isEnemyArmor(armor.color, state->enemy_color);
@@ -1273,7 +1329,7 @@ nlohmann::json telemetryFrame(
     data["obs"]["reproj_err"] = leftmost->reprojection_error;
   }
 
-  // ekf: 目标提交的十五维误差状态整车模型。
+  // ekf: 目标提交的十三维误差状态整车模型。
   if (target) {
     const Eigen::VectorXd x = target->ekf_x();
     data["ekf"]["x"] = x[0];
@@ -1287,11 +1343,6 @@ nlohmann::json telemetryFrame(
     data["ekf"]["r"] = x[8];
     data["ekf"]["r2_or_dz1"] = x[9];
     data["ekf"]["height_or_dz2"] = x[10];
-    if (target->armor_num() == 4) {
-      data["ekf"]["height_1"] = x[L3Estimation::VehicleModel::idx::HEIGHT];
-      data["ekf"]["height_2"] = x[L3Estimation::VehicleModel::idx::HEIGHT2];
-      data["ekf"]["height_3"] = x[L3Estimation::VehicleModel::idx::HEIGHT3];
-    }
     data["ekf"]["rot_y"] = target->rawState()[11] * kRadToDeg;
     data["ekf"]["rot_x"] = target->rawState()[12] * kRadToDeg;
     data["ekf"]["last_id"] = target->last_id;
@@ -1300,20 +1351,6 @@ nlohmann::json telemetryFrame(
     const auto& residual = target->lastLightResidual();
     data["ekf"]["nis"] = target->lastNis();
     data["ekf"]["nis_dof"] = target->lastNisDof();
-    const auto& innovation = target->lastInnovation();
-    const bool updated = innovation.timestamp == timestamp;
-    data["ekf"]["innovation_updated"] = updated;
-    data["ekf"]["matched_armors"] = updated ? innovation.armors : 0;
-    data["ekf"]["isolated_lights"] = updated ? innovation.isolated_lights : 0;
-    data["ekf"]["corner_innovations"] = nlohmann::json::array();
-    if (updated) {
-      for (const auto& corner : innovation.corners)
-        data["ekf"]["corner_innovations"].push_back({
-          {"armor_id", corner.armor_id}, {"is_left", corner.is_left},
-          {"isolated", corner.isolated}, {"endpoint", corner.endpoint},
-          {"du_px", corner.du}, {"dv_px", corner.dv},
-          {"raw_nis", corner.nis}, {"variance_scale", corner.variance_scale}});
-    }
 
     data["ekf"]["lights"] = residual.light_count;
     data["ekf"]["res_shift_perp"] = residual.shift_perp.mean;

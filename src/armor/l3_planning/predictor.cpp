@@ -44,8 +44,6 @@ constexpr double kPi = 3.14159265358979323846;
          && std::isfinite(target.radius)
          && std::isfinite(target.radius_offset)
          && std::isfinite(target.height_offset)
-         && std::isfinite(target.height_offset_2)
-         && std::isfinite(target.height_offset_3)
          && target.radius > 0.0
          && (target.armor_count != 4 || second_radius > 0.0)
          && heights_valid
@@ -80,8 +78,6 @@ constexpr double kPi = 3.14159265358979323846;
     r2 = std::exp(raw[VM::idx::LOG_R2]);
     predicted.radius_offset = r2 - r1;
     predicted.height_offset = raw[VM::idx::HEIGHT];
-    predicted.height_offset_2 = raw[VM::idx::HEIGHT2];
-    predicted.height_offset_3 = raw[VM::idx::HEIGHT3];
   } else {
     predicted.radius_offset = 0.0;
     predicted.height_offset = 0.0;
@@ -100,8 +96,6 @@ constexpr double kPi = 3.14159265358979323846;
     jacobian(L3Estimation::RADIUS_OFFSET, 8) = -r1;
     jacobian(L3Estimation::RADIUS_OFFSET, 9) = r2;
     jacobian(L3Estimation::HEIGHT_OFFSET, 10) = 1.0;
-    jacobian(L3Estimation::HEIGHT_OFFSET_2, VM::idx::HEIGHT2) = 1.0;
-    jacobian(L3Estimation::HEIGHT_OFFSET_3, VM::idx::HEIGHT3) = 1.0;
   }
   predicted.covariance =
     jacobian * filter.covariance() * jacobian.transpose();
@@ -207,7 +201,7 @@ PredictionResult Predictor::predict(const PredictionRequest& request) const
   }
 
   for (int armor_id = begin_id; armor_id < end_id; ++armor_id) {
-    // 四装甲模型中 0/2 与 1/3 使用两组半径，各块板有独立高度。
+    // 四装甲模型中 0/2 与 1/3 使用两组半径和两组高度差。
     const bool second_group = armor_count == 4 && armor_id % 2 != 0;
     const double radius =
       result.predicted_vehicle.radius

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <opencv2/imgproc.hpp>
 
@@ -46,7 +47,8 @@ PreprocessedImage ImagePreprocessor::run(const cv::Mat& image, const InferenceIn
 }
 
 void ImagePreprocessor::runInto(const cv::Mat& image, const InferenceInputSpec& input_spec,
-                                PreprocessedImage& output, const ImagePreprocessConfig& config)
+                                PreprocessedImage& output, const ImagePreprocessConfig& config,
+                                std::span<std::uint8_t> direct_target)
 {
   if (image.empty()) {
     throw std::invalid_argument("ImagePreprocessor received an empty image");
@@ -65,7 +67,7 @@ void ImagePreprocessor::runInto(const cv::Mat& image, const InferenceInputSpec& 
       std::min(static_cast<double>(model_width) / static_cast<double>(image.cols),
                static_cast<double>(model_height) / static_cast<double>(image.rows));
 
-  //浮点缩放结果直接截断为整数，不使用四舍五入。
+  // 浮点缩放结果直接截断为整数，不使用四舍五入。
   const int resized_width = std::max(1, static_cast<int>(image.cols * resize_scale));
   const int resized_height = std::max(1, static_cast<int>(image.rows * resize_scale));
   const int total_padding_x = model_width - resized_width;
@@ -83,6 +85,7 @@ void ImagePreprocessor::runInto(const cv::Mat& image, const InferenceInputSpec& 
 
   output.input.name = input_spec.name;
   output.input.shape = input_spec.shape;
+  // Decoder 接到模型关键点后，必须用这份同帧变换还原原图坐标，不能重新猜 scale。
   output.transform = {.source_size = image.size(),
                       .model_size = {model_width, model_height},
                       .source_to_model_scale = resize_scale,
@@ -90,28 +93,43 @@ void ImagePreprocessor::runInto(const cv::Mat& image, const InferenceInputSpec& 
                       .pad_top = pad_top,
                       .pad_right = pad_right,
                       .pad_bottom = pad_bottom};
-  // 裸指针构造的 Mat 没有可延长的所有权，必须复制到独立存储。
-  if (image.size() == cv::Size(model_width, model_height) && image.isContinuous() && image.u) {
-    output.input.setExternalView(image.data, image.total() * image.elemSize(),
-                                 std::make_shared<cv::Mat>(image));
-    return;
+
+  const std::size_t required_bytes =
+      static_cast<std::size_t>(model_width) * static_cast<std::size_t>(model_height) * 3;
+  std::span<std::uint8_t> nhwc;
+  if (direct_target.data() != nullptr && direct_target.size() == required_bytes) {
+    // 后端提供了可直接写入的默认输入张量：跳过外部张量重绑定，直接把结果写进目标缓冲。
+    static const int kBorrowedTag = 0;
+    static const std::shared_ptr<const void> kBorrowedOwner(&kBorrowedTag, [](const void*) {});
+    output.input.setExternalView(direct_target.data(), direct_target.size(), kBorrowedOwner);
+    nhwc = direct_target;
+  } else {
+    // 裸指针构造的 Mat 没有可延长的所有权，必须复制到独立存储。
+    if (image.size() == cv::Size(model_width, model_height) && image.isContinuous() && image.u) {
+      output.input.setExternalView(image.data, image.total() * image.elemSize(),
+                                   std::make_shared<cv::Mat>(image));
+      return;
+    }
+    // 固定模型尺寸时复用最终 U8 缓冲区，不清零内容区。
+    nhwc = output.input.resizeOwnedData(required_bytes);
   }
 
-  // 固定模型尺寸时复用最终 U8 缓冲区，不清零内容区。
-  const auto nhwc = output.input.resizeOwnedData(static_cast<std::size_t>(model_width) *
-                                                static_cast<std::size_t>(model_height) * 3);
   cv::Mat letterboxed(model_height, model_width, CV_8UC3, nhwc.data());
   // 内容区会由 copyTo/resize 完整覆盖。只填当前四边，ROI、贴齐方式或颜色
   // 改变时也不会把上一帧内容留在新的补边区。
-  if (pad_top > 0)
+  if (pad_top > 0) {
     letterboxed.rowRange(0, pad_top).setTo(config.padding_color);
-  if (pad_bottom > 0)
+  }
+  if (pad_bottom > 0) {
     letterboxed.rowRange(model_height - pad_bottom, model_height).setTo(config.padding_color);
-  if (pad_left > 0)
+  }
+  if (pad_left > 0) {
     letterboxed(cv::Rect(0, pad_top, pad_left, resized_height)).setTo(config.padding_color);
-  if (pad_right > 0)
+  }
+  if (pad_right > 0) {
     letterboxed(cv::Rect(model_width - pad_right, pad_top, pad_right, resized_height))
-      .setTo(config.padding_color);
+        .setTo(config.padding_color);
+  }
 
   const cv::Rect content_rect(pad_left, pad_top, resized_width, resized_height);
   cv::Mat content = letterboxed(content_rect);

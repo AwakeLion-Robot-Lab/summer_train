@@ -10,7 +10,7 @@
 
 namespace L3Estimation {
 
-// 规划使用的只读状态副本：两组半径通过半径差表达，四板车保留三个独立高度差。
+// 规划使用的只读状态副本：两组半径通过半径差表达，四板车使用奇偶两组高度差。
 enum StateIndex : int {
   XC = 0,
   VX = 1,
@@ -23,9 +23,7 @@ enum StateIndex : int {
   RADIUS = 8,
   RADIUS_OFFSET = 9,
   HEIGHT_OFFSET = 10,
-  HEIGHT_OFFSET_2 = 11,
-  HEIGHT_OFFSET_3 = 12,
-  STATE_DIM = 13
+  STATE_DIM = 11
 };
 
 using StateVector = Eigen::Matrix<double, STATE_DIM, 1>;
@@ -40,9 +38,7 @@ struct TargetState {
   double yaw_rate{0.0};
   double radius{0.0};
   double radius_offset{0.0};
-  double height_offset{0.0}; // 1 号板相对 0 号板的高度
-  double height_offset_2{0.0};
-  double height_offset_3{0.0};
+  double height_offset{0.0}; // 1/3 号板相对 0/2 号板的高度差
   std::array<double, 3> three_armor_height_offsets{0.0, 0.0, 0.0};
   StateCovariance covariance{StateCovariance::Identity()};
   std::chrono::steady_clock::time_point timestamp{};
@@ -52,7 +48,7 @@ struct TargetState {
 
   double armorHeightOffset(int id) const {
     if (armor_count == 3) return three_armor_height_offsets.at(id);
-    return std::array<double,4>{0.0,height_offset,height_offset_2,height_offset_3}.at(id);
+    return (id % 2 != 0) ? height_offset : 0.0;
   }
 };
 

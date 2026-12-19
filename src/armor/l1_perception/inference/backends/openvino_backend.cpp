@@ -33,10 +33,27 @@ struct OpenVinoBackend::Impl
       : compiled_model(std::move(model))
       , infer_request(compiled_model.create_infer_request())
     {
+      try {
+        ov::Tensor tensor = infer_request.get_input_tensor();
+        if (tensor && tensor.get_element_type() == ov::element::u8 && tensor.is_continuous()) {
+          default_input_tensor = std::move(tensor);
+          default_input_data = default_input_tensor.data<std::uint8_t>();
+          default_input_size = default_input_tensor.get_size();
+          using_default_input = true;
+        }
+      } catch (...) {
+        default_input_data = nullptr;
+        default_input_size = 0;
+        using_default_input = false;
+      }
     }
 
     ov::CompiledModel compiled_model;  // 必须活得比 infer_request 长。
     ov::InferRequest infer_request;
+    ov::Tensor default_input_tensor;
+    std::uint8_t* default_input_data{nullptr};
+    std::size_t default_input_size{0};
+    bool using_default_input{false};
     std::atomic_bool busy{false};
   };
 
@@ -278,7 +295,25 @@ const InferenceInputSpec& OpenVinoBackend::inputSpec() const
   return input_spec_;
 }
 
+std::span<std::uint8_t> OpenVinoBackend::mutableInputBuffer() noexcept
+{
+#if defined(NEWVISION_HAS_OPENVINO)
+  if (!ready() || impl_->request->busy.load() || impl_->request->default_input_data == nullptr) {
+    return {};
+  }
+  return {impl_->request->default_input_data, impl_->request->default_input_size};
+#else
+  return {};
+#endif
+}
+
 InferenceResult OpenVinoBackend::infer(const InferenceInput& input)
+{
+  return inferWithOverlap(input, {});
+}
+
+InferenceResult OpenVinoBackend::inferWithOverlap(
+  const InferenceInput& input, const std::function<void()>& on_running)
 {
   if (!ready()) {
     throw std::logic_error("OpenVinoBackend infer() called before load()");
@@ -292,12 +327,50 @@ InferenceResult OpenVinoBackend::infer(const InferenceInput& input)
   // lease 在 Result 的零拷贝 view 中继续存活，独占本帧请求及其输出缓冲区。
   auto lease = std::make_shared<Impl::ResultLease>(impl_->request);
   const std::span<const std::uint8_t> input_values = input.values();
-  // OpenVINO Tensor 仅临时借用 input.values()；infer() 是同步调用，返回前 input 仍然有效。
-  const ov::Shape input_shape(input.shape.begin(), input.shape.end());
-  ov::Tensor input_tensor(
-    ov::element::u8, input_shape, const_cast<std::uint8_t*>(input_values.data()));
-  lease->infer_request.set_input_tensor(input_tensor);
-  lease->infer_request.infer();
+  const bool matches_default =
+    impl_->request->default_input_data != nullptr &&
+    input_values.data() == impl_->request->default_input_data &&
+    input_values.size() == impl_->request->default_input_size;
+  if (matches_default) {
+    // 预处理已直接写入默认输入张量：仅当上一帧曾绑定外部缓冲时才重绑一次，
+    // 稳态路径彻底跳过每帧 set_input_tensor 的 OpenCL 缓冲重绑定开销。
+    if (!impl_->request->using_default_input) {
+      lease->infer_request.set_input_tensor(impl_->request->default_input_tensor);
+      impl_->request->using_default_input = true;
+    }
+  } else {
+    // OpenVINO Tensor 仅临时借用 input.values()；返回前 input 仍然有效。
+    const ov::Shape input_shape(input.shape.begin(), input.shape.end());
+    ov::Tensor input_tensor(
+      ov::element::u8, input_shape, const_cast<std::uint8_t*>(input_values.data()));
+    lease->infer_request.set_input_tensor(input_tensor);
+    impl_->request->using_default_input = false;
+  }
+
+  if (on_running) {
+    // 先把计算推给 GPU/加速器，再在等待窗口内并行执行 CPU 工作。
+    // RAII 守卫保证即使回调抛异常也会先等请求结束，避免悬空输入内存。
+    lease->infer_request.start_async();
+    struct AsyncWaitGuard
+    {
+      ov::InferRequest& request;
+      bool completed{false};
+      ~AsyncWaitGuard()
+      {
+        if (!completed) {
+          try {
+            request.wait();
+          } catch (...) {
+          }
+        }
+      }
+    } wait_guard{lease->infer_request};
+    on_running();
+    lease->infer_request.wait();
+    wait_guard.completed = true;
+  } else {
+    lease->infer_request.infer();
+  }
 
   InferenceResult result;
   result.outputs.reserve(impl_->output_names.size());
@@ -324,6 +397,7 @@ InferenceResult OpenVinoBackend::infer(const InferenceInput& input)
   return result;
 #else
   (void)input;
+  (void)on_running;
   throw std::runtime_error("OpenVINO support is not enabled");
 #endif
 }

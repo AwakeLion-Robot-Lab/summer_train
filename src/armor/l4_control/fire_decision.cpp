@@ -195,13 +195,14 @@ FireDecision FireDecider::decide(const FireInput& input) const
     reject(RejectReason::OutsideHitWindow);
   }
 
-  // 跟随和提前预测继续输出；尚未确定的独立高度不能获得开火资格。
-  if (input.target && input.target->armor_num() == 4 && plan.armor_id > 0 && plan.armor_id < 4) {
+  // 跟随和提前预测继续输出；13 维奇偶板模型下，奇偶高度差尚未收敛时奇数板不能获得开火资格。
+  if (input.target && input.target->armor_num() == 4
+      && plan.armor_id > 0 && plan.armor_id < 4 && (plan.armor_id % 2 != 0)) {
     namespace VM = L3Estimation::VehicleModel;
-    const int index = VM::armorHeightIndex(plan.armor_id,4,input.target->name);
+    const int index = VM::idx::HEIGHT;
     auto predicted = input.target->snapshot();
     if (plan.impact_time >= predicted.t()) predicted.predict(plan.impact_time);
-    const double variance = predicted.covariance()(index,index);
+    const double variance = predicted.covariance()(index, index);
     const double radius_deduction =
       0.5 * config_.bullet_diameter * config_.bullet_radius_margin_scale;
     double half_height = std::max(

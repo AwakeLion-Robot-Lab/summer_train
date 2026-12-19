@@ -176,24 +176,23 @@ mpc:
   initial_velocity_weight: 6000.0
 
   yaw:
-    # Q_yaw[0]：yaw 角度跟踪误差权重；README 值为 9e6。
-    angle_weight: 9000000.0
+    # Q_yaw[0]：yaw 角度跟踪误差权重；柔化换板斜坡，抑制对 EKF 相位噪声的放大及 8.4 Hz 云台谐振激发（原 9e6）。
+    angle_weight: 2000000.0
     # Q_yaw[1]：yaw 角速度跟踪误差权重；README 值为 0。
     velocity_weight: 0.0
     # R_yaw[0]：yaw 加速度使用代价；README 值为 1，必须大于 0。
     acceleration_weight: 1.0
-    # yaw 最小/最大允许角加速度（rad/s^2）；对齐常见步兵云台能力（35~50 rad/s^2），按实车标定微调。
-    min_acceleration_rad_s2: -40.0
-    max_acceleration_rad_s2: 40.0
+    # yaw 最小/最大允许角加速度（rad/s^2）；收窄换板急启停冲击（原 ±40），按实车标定微调。
+    min_acceleration_rad_s2: -25.0
+    max_acceleration_rad_s2: 25.0
 
   pitch:
-    # Q_pitch[0]：pitch 角度跟踪误差权重；README 值为 9e6。
-    angle_weight: 9000000.0
+    # Q_pitch[0]：pitch 角度跟踪误差权重；柔化高度差换板跳变，压制 8.4 Hz 闭环谐振峰（原 9e6）。
+    angle_weight: 1000000.0
     # Q_pitch[1]：pitch 角速度跟踪误差权重；README 值为 0。
     velocity_weight: 0.0
     # R_pitch[0]：pitch 加速度使用代价；README 值为 1，必须大于 0。
     acceleration_weight: 1.0
-    # pitch 最小允许角加速度；由 README 的绝对上限 100 取负值，单位 rad/s^2。
-    min_acceleration_rad_s2: -100.0
-    # pitch 最大允许角加速度；README 值为 100 rad/s^2。
-    max_acceleration_rad_s2: 100.0
+    # pitch 最小/最大允许角加速度（rad/s^2）；收窄换板俯仰冲击（原 ±100）。
+    min_acceleration_rad_s2: -30.0
+    max_acceleration_rad_s2: 30.0

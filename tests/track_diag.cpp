@@ -55,8 +55,9 @@ const std::string kCommandLineKeys =
   "{help h usage ? | false | 输出命令行参数说明}"
   "{config | config/auto_aim.yaml | 识别和估计配置}"
   "{calibration c | config/camera_config.yaml | 相机标定 yaml}"
-  "{model m | model/armor_model/yolov5.xml | OpenVINO 装甲板模型}"
-  "{device d | CPU | OpenVINO 推理设备}"
+  "{model m |  | OpenVINO 装甲板模型，留空则沿用 auto_aim.yaml}"
+  "{device d |  | OpenVINO 推理设备，留空则沿用 auto_aim.yaml}"
+  "{no-net-roi | false | 禁用网络跟踪 ROI 与冷启动 ROI（仅用于对比实验）}"
   "{enemy | blue | 敌方颜色：red / blue / any}"
   "{convention | imu | 录像四元数约定：imu / sp}"
   "{serial-config | config/serial_config.yaml | convention=imu 时读 R_imu_barrel}"
@@ -389,16 +390,23 @@ int main(int argc, char* argv[])
     require(calibration.barrelExtrinsicsReady(), calibration_path + " 缺少 T_barrel_camera");
 
     // L2/L3/L4 参数一律从 auto_aim.yaml 读，回放和实机用同一份数值——否则在
-    // YAML 里调噪声或精修阈值，这里根本看不出变化。
+    // YAML 里调噪声或检测阈值，这里根本看不出变化。
     const auto runtime_config = runtime::loadAutoAimConfig(cli.get<std::string>("config"));
 
+    const bool use_net_roi = !cli.get<bool>("no-net-roi");
     runtime::AutoAimConfig detector_config = runtime_config;
-    detector_config.model_path = cli.get<std::string>("model");
-    detector_config.inference.model_path = detector_config.model_path;
-    detector_config.inference_device = cli.get<std::string>("device");
-    detector_config.inference.device = detector_config.inference_device;
+    const std::string model_override = cli.get<std::string>("model");
+    if (!model_override.empty()) {
+      detector_config.model_path = model_override;
+      detector_config.inference.model_path = detector_config.model_path;
+    }
+    const std::string device_override = cli.get<std::string>("device");
+    if (!device_override.empty()) {
+      detector_config.inference_device = device_override;
+      detector_config.inference.device = detector_config.inference_device;
+    }
     L2Perception::ArmorDetector detector =
-      runtime::makeDetector(detector_config, true);
+      runtime::makeDetector(detector_config, !model_override.empty());
     require(detector.ready(), "ArmorDetector 未就绪");
 
     const L3Estimation::ArmorConfig & armor_config = runtime_config.armor;
@@ -464,14 +472,6 @@ int main(int argc, char* argv[])
     std::ofstream pred_csv(out_dir / "pred.csv");
     pred_csv << "frame,t,horizon,center_err,armor_err,armor_yaw_err_deg,obs_err\n";
     pred_csv << std::fixed;
-    std::ofstream innovation_csv(out_dir / "innovation.csv");
-    innovation_csv << "frame,t,armor_id,is_left,isolated,endpoint,du_px,dv_px,raw_nis,variance_scale\n";
-    std::ofstream innovation_frames(out_dir / "innovation_frames.csv");
-    innovation_frames << "frame,t,updated,armors,isolated_lights,corners,downweighted,depth_variance_scale\n";
-    // 同一个物理板的观测、更新前/后绿框高度。prior 来自本帧真实滤波创新，
-    // 避免把正常旋转、相机运动或上一帧快照外推误差算成更新跳变。
-    std::ofstream height_csv(out_dir / "height_switch.csv");
-    height_csv << "frame,t,armor_id,obs_v,prior_v,posterior_v,correction_v,z,height,rot_x,rot_y\n";
 
     cv::Mat img;
     PoseSample pose;
@@ -533,15 +533,37 @@ int main(int argc, char* argv[])
       const double dt = last_time ? L6Telemetry::delta_time(timestamp, *last_time) : 0.0;
       last_time = timestamp;
 
-      auto armors = detector.detect(img);
-      std::erase_if(armors, [enemy_color](const L2Perception::Armor& armor) {
+      const auto not_enemy = [enemy_color](const L2Perception::Armor& armor) {
         return enemy_color != L2Perception::ArmorColor::Unknown && armor.color != enemy_color;
-      });
+      };
+      // 与实跑路径一致：网络 ROI + 冷启动 ROI + 侧边灯条一并走完。
+      const cv::Rect net_roi = use_net_roi
+        ? tracker.netFocusRoi(
+            q_world_barrel, timestamp, img.size(), detector.net_aspect_ratio())
+        : cv::Rect(0, 0, img.cols, img.rows);
+      const auto light_hints = tracker.lightHints(q_world_barrel, timestamp);
+      L2Perception::ArmorFrame detection_frame =
+        detector.detectFrame(img, net_roi, enemy_color, light_hints);
+      std::erase_if(detection_frame.armors, not_enemy);
+      if (use_net_roi) {
+        if (const auto init_roi = tracker.initRoi(
+              detection_frame.armors, q_world_barrel, timestamp, img.size(),
+              detector.net_aspect_ratio())) {
+          L2Perception::ArmorFrame refined =
+            detector.detectFrame(img, *init_roi, enemy_color, light_hints);
+          std::erase_if(refined.armors, not_enemy);
+          if (!refined.armors.empty()) {
+            detection_frame = std::move(refined);
+          }
+        }
+      }
+      auto& armors = detection_frame.armors;
       det_total += armors.size();
       if (!armors.empty()) ++frames_with_det;
 
       solver.set_R_world_barrel(q_world_barrel);
-      const auto target = tracker.track(armors, q_world_barrel, timestamp);
+      const auto target = tracker.track(
+        armors, detection_frame.lights, q_world_barrel, timestamp);
       std::vector<L3Estimation::Armor> observations;
       observations.reserve(armors.size());
       for (const auto& detection : armors) {
@@ -672,14 +694,14 @@ int main(int argc, char* argv[])
                 << gimbal_yaw * kRadToDeg << ',' << armors.size() << ',' << usable_here << ','
                 << match_here << ',' << stateName(state) << ',';
       if (target) {
-        // 内部状态前十一维：[xc, vx, yc, vy, z, vz, yaw, v_yaw, r1, r2-r1, z2-z1]。
+        // ekf_x() 前十一维：[xc, vx, yc, vy, z, vz, yaw, v_yaw, r1, r2(或dz1), dz(或dz2)]。
         const Eigen::VectorXd tx = target->ekf_x();
         const double nis = target->lastNis();
         frame_csv << tx[0] << ',' << tx[1] << ','
                   << tx[2] << ',' << tx[3] << ','
                   << tx[4] << ',' << tx[5] << ','
                   << tx[6] * kRadToDeg << ',' << tx[7] << ',' << tx[8]
-                  << ',' << tx[8] + tx[9] << ',' << tx[10] << ','
+                  << ',' << tx[9] << ',' << tx[10] << ','
                   << target->last_id << ',' << (target->last_id != 0 ? 1 : 0) << ','
                   << (target->jumped ? 1 : 0) << ','
                   << (state == L3Estimation::TrackState::TempLost ? 0 : 1) << ','
@@ -695,51 +717,6 @@ int main(int argc, char* argv[])
                 << ',' << res_dist_value << ','
                 << res_yaw_value << ',' << (reset ? 1 : 0) << '\n';
       previous_target = target;
-      const auto* diag = target && target->lastInnovation().timestamp == timestamp
-        ? &target->lastInnovation() : nullptr;
-      int downweighted = 0;
-      if (diag) {
-        for (const auto& corner : diag->corners) {
-          downweighted += corner.variance_scale > 1.0;
-          innovation_csv << frame_index << ',' << pose.seconds << ',' << corner.armor_id
-            << ',' << corner.is_left << ',' << corner.isolated << ',' << corner.endpoint
-            << ',' << corner.du << ',' << corner.dv << ',' << corner.nis
-            << ',' << corner.variance_scale << '\n';
-        }
-      }
-      innovation_frames << frame_index << ',' << pose.seconds << ',' << (diag ? 1 : 0)
-        << ',' << (diag ? diag->armors : 0) << ',' << (diag ? diag->isolated_lights : 0)
-        << ',' << (diag ? diag->corners.size() : 0) << ',' << downweighted
-        << ',' << (diag ? diag->depth_variance_scale : 1.0) << '\n';
-
-      if (diag) {
-        const auto& used = tracker.usedLights();
-        for (const auto& left : used) {
-          if (left.isolated || !left.is_left) continue;
-          const auto right = std::find_if(used.begin(), used.end(), [&](const auto& light) {
-            return !light.isolated && !light.is_left && light.armor_id == left.armor_id;
-          });
-          if (right == used.end()) continue;
-          double dv_sum = 0.0;
-          int endpoints = 0;
-          for (const auto& corner : diag->corners) {
-            if (!corner.isolated && corner.armor_id == left.armor_id) {
-              dv_sum += corner.dv;
-              ++endpoints;
-            }
-          }
-          const auto post = armorBoxCenter(*target, left.armor_id, calibration, q_world_barrel);
-          if (endpoints != 4 || !post) continue;
-          const double observed = (left.top.y + left.bottom.y + right->top.y + right->bottom.y) / 4.0;
-          const double prior = observed - dv_sum / 4.0;
-          const auto& x = target->rawState();
-          namespace V = L3Estimation::VehicleModel;
-          height_csv << frame_index << ',' << pose.seconds << ',' << left.armor_id << ','
-            << observed << ',' << prior << ',' << post->y << ',' << post->y - prior << ','
-            << x[V::idx::CZ] << ',' << x[V::idx::HEIGHT] << ','
-            << x[V::idx::ROT_X] << ',' << x[V::idx::ROT_Y] << '\n';
-        }
-      }
 
       // 叠加层像素位置：整车中心 + 四块板的框心，外加当帧检出的板心作参照。
       {

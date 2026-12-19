@@ -1,10 +1,12 @@
 #include "l1_perception/inference/backends/tensorrt_backend.hpp"
+#include "l1_perception/inference/backends/tensorrt_convert.hpp"
 
 #include <algorithm>
-#include <bit>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -353,75 +355,6 @@ TensorRtPtr<nvinfer1::ICudaEngine> buildEngineFromOnnx(
   return TensorRtPtr<nvinfer1::ICudaEngine>{engine};
 }
 
-std::uint16_t floatToHalf(float value) noexcept
-{
-  const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
-  const std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16U) & 0x8000U);
-  const std::uint32_t exponent = (bits >> 23U) & 0xffU;
-  std::uint32_t mantissa = bits & 0x7fffffU;
-
-  if (exponent == 0xffU) {
-    return static_cast<std::uint16_t>(sign | (mantissa == 0 ? 0x7c00U : 0x7e00U));
-  }
-
-  int half_exponent = static_cast<int>(exponent) - 127 + 15;
-  if (half_exponent >= 31) {
-    return static_cast<std::uint16_t>(sign | 0x7c00U);
-  }
-  if (half_exponent <= 0) {
-    if (half_exponent < -10) {
-      return sign;
-    }
-
-    mantissa |= 0x800000U;
-    const int shift = 14 - half_exponent;
-    std::uint32_t half_mantissa = mantissa >> shift;
-    const std::uint32_t remainder = mantissa & ((1U << shift) - 1U);
-    const std::uint32_t halfway = 1U << (shift - 1);
-    if (remainder > halfway || (remainder == halfway && (half_mantissa & 1U) != 0U)) {
-      ++half_mantissa;
-    }
-    return static_cast<std::uint16_t>(sign | half_mantissa);
-  }
-
-  std::uint32_t half_mantissa = mantissa >> 13U;
-  const std::uint32_t remainder = mantissa & 0x1fffU;
-  if (remainder > 0x1000U || (remainder == 0x1000U && (half_mantissa & 1U) != 0U)) {
-    ++half_mantissa;
-  }
-  if (half_mantissa == 0x400U) {
-    half_mantissa = 0;
-    ++half_exponent;
-    if (half_exponent >= 31) {
-      return static_cast<std::uint16_t>(sign | 0x7c00U);
-    }
-  }
-  return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(half_exponent) << 10U)
-                                    | half_mantissa);
-}
-
-float halfToFloat(std::uint16_t value) noexcept
-{
-  const std::uint32_t sign = (value >> 15U) & 1U;
-  const std::uint32_t exponent = (value >> 10U) & 0x1fU;
-  const std::uint32_t mantissa = value & 0x3ffU;
-
-  float result = 0.0F;
-  if (exponent == 0) {
-    if (mantissa != 0) {
-      result = std::ldexp(static_cast<float>(mantissa), -24);
-    }
-  } else if (exponent == 0x1fU) {
-    result = mantissa == 0 ? std::numeric_limits<float>::infinity()
-                           : std::numeric_limits<float>::quiet_NaN();
-  } else {
-    result = std::ldexp(1.0F + static_cast<float>(mantissa) / 1024.0F,
-                        static_cast<int>(exponent) - 15);
-  }
-
-  return sign == 0 ? result : -result;
-}
-
 }  // namespace
 
 struct TensorRtBackend::Impl
@@ -434,6 +367,7 @@ struct TensorRtBackend::Impl
     std::size_t byte_count{0};
     nvinfer1::DataType data_type{nvinfer1::DataType::kFLOAT};
     void* device_buffer{nullptr};
+    void* host_pinned{nullptr};
   };
 
   TensorRtPtr<nvinfer1::IRuntime> runtime;
@@ -443,6 +377,7 @@ struct TensorRtBackend::Impl
   std::mutex inference_mutex;
   cudaStream_t stream{nullptr};
   void* device_input{nullptr};
+  void* host_input_pinned{nullptr};
   std::vector<OutputBinding> outputs;
 
   int device_index{0};
@@ -453,8 +388,8 @@ struct TensorRtBackend::Impl
   std::size_t input_byte_count{0};
   float normalization_divisor{255.0F};
   ModelColorOrder model_color_order{ModelColorOrder::Rgb};
-  std::vector<float> host_input_float;
-  std::vector<std::uint16_t> host_input_half;
+  std::array<float, 256> u8_to_float_lut{};
+  std::array<std::uint16_t, 256> u8_to_half_lut{};
 
   ~Impl() noexcept { release(); }
 
@@ -476,10 +411,18 @@ struct TensorRtBackend::Impl
       (void)cudaFree(device_input);
       device_input = nullptr;
     }
+    if (host_input_pinned != nullptr) {
+      (void)cudaFreeHost(host_input_pinned);
+      host_input_pinned = nullptr;
+    }
     for (auto& output : outputs) {
       if (output.device_buffer != nullptr) {
         (void)cudaFree(output.device_buffer);
         output.device_buffer = nullptr;
+      }
+      if (output.host_pinned != nullptr) {
+        (void)cudaFreeHost(output.host_pinned);
+        output.host_pinned = nullptr;
       }
     }
 
@@ -612,17 +555,25 @@ void TensorRtBackend::load(const InferenceModelConfig& config)
   }
   checkCuda(cudaStreamCreate(&next->stream), "cudaStreamCreate");
   checkCuda(cudaMalloc(&next->device_input, next->input_byte_count), "cudaMalloc(input)");
+  checkCuda(cudaMallocHost(&next->host_input_pinned, next->input_byte_count),
+            "cudaMallocHost(input)");
+  if (!next->context->setTensorAddress(next->input_name.c_str(), next->device_input)) {
+    throw std::runtime_error("TensorRtBackend failed to bind input tensor: " + next->input_name);
+  }
   for (auto& output : next->outputs) {
     checkCuda(cudaMalloc(&output.device_buffer, output.byte_count), "cudaMalloc(output)");
+    checkCuda(cudaMallocHost(&output.host_pinned, output.byte_count), "cudaMallocHost(output)");
+    if (!next->context->setTensorAddress(output.name.c_str(), output.device_buffer)) {
+      throw std::runtime_error("TensorRtBackend failed to bind output tensor: " + output.name);
+    }
   }
 
   next->normalization_divisor = config.normalization_divisor;
   next->model_color_order = config.model_color_order;
-  if (next->input_data_type == nvinfer1::DataType::kFLOAT) {
-    next->host_input_float.resize(next->input_byte_count / sizeof(float));
-  } else {
-    next->host_input_half.resize(next->input_byte_count / sizeof(std::uint16_t));
-  }
+  next->u8_to_float_lut = detail::makeU8ToFloatLut(next->normalization_divisor);
+  next->u8_to_half_lut = detail::makeU8ToHalfLut(next->normalization_divisor);
+  // 预热 FP16 -> FP32 输出查找表，避免首帧推理时初始化。
+  (void)detail::halfToFloatTable();
 
   InferenceInputSpec next_input_spec;
   next_input_spec.name = next->input_name;
@@ -660,6 +611,12 @@ const InferenceInputSpec& TensorRtBackend::inputSpec() const
 
 InferenceResult TensorRtBackend::infer(const InferenceInput& input)
 {
+  return inferWithOverlap(input, {});
+}
+
+InferenceResult TensorRtBackend::inferWithOverlap(
+  const InferenceInput& input, const std::function<void()>& on_running)
+{
   if (!ready()) {
     throw std::logic_error("TensorRtBackend infer() called before load()");
   }
@@ -674,99 +631,73 @@ InferenceResult TensorRtBackend::infer(const InferenceInput& input)
   const std::span<const std::uint8_t> input_values = input.values();
   const std::size_t plane_size = impl_->input_height * impl_->input_width;
   const bool swap_red_blue = impl_->model_color_order == ModelColorOrder::Rgb;
-  const auto sourceValue = [&](std::size_t row, std::size_t column, std::size_t channel) {
-    const std::size_t source_channel = swap_red_blue ? 2U - channel : channel;
-    return static_cast<float>(input_values[(row * impl_->input_width + column) * 3U
-                                            + source_channel])
-           / impl_->normalization_divisor;
-  };
 
+  // 查表拆平面直写页锁定宿主缓冲：消除逐像素浮点除法、软件 floatToHalf 与可分页缓冲中转。
   if (impl_->input_data_type == nvinfer1::DataType::kFLOAT) {
-    for (std::size_t row = 0; row < impl_->input_height; ++row) {
-      for (std::size_t column = 0; column < impl_->input_width; ++column) {
-        for (std::size_t channel = 0; channel < 3; ++channel) {
-          impl_->host_input_float[channel * plane_size + row * impl_->input_width + column] =
-            sourceValue(row, column, channel);
-        }
-      }
-    }
-    checkCuda(cudaMemcpyAsync(
-                impl_->device_input, impl_->host_input_float.data(), impl_->input_byte_count,
-                cudaMemcpyHostToDevice, impl_->stream),
-              "cudaMemcpyAsync(input)");
+    detail::convertU8NhwcToPlanar(
+      input_values.data(), plane_size, swap_red_blue, impl_->u8_to_float_lut,
+      static_cast<float*>(impl_->host_input_pinned));
   } else {
-    for (std::size_t row = 0; row < impl_->input_height; ++row) {
-      for (std::size_t column = 0; column < impl_->input_width; ++column) {
-        for (std::size_t channel = 0; channel < 3; ++channel) {
-          impl_->host_input_half[channel * plane_size + row * impl_->input_width + column] =
-            floatToHalf(sourceValue(row, column, channel));
-        }
-      }
-    }
-    checkCuda(cudaMemcpyAsync(
-                impl_->device_input, impl_->host_input_half.data(), impl_->input_byte_count,
-                cudaMemcpyHostToDevice, impl_->stream),
-              "cudaMemcpyAsync(input)");
+    detail::convertU8NhwcToPlanar(
+      input_values.data(), plane_size, swap_red_blue, impl_->u8_to_half_lut,
+      static_cast<std::uint16_t*>(impl_->host_input_pinned));
   }
 
-  if (!impl_->context->setTensorAddress(impl_->input_name.c_str(), impl_->device_input)) {
-    throw std::runtime_error("TensorRtBackend failed to bind input tensor: " + impl_->input_name);
-  }
-  for (const auto& output : impl_->outputs) {
-    if (!impl_->context->setTensorAddress(output.name.c_str(), output.device_buffer)) {
-      throw std::runtime_error("TensorRtBackend failed to bind output tensor: " + output.name);
-    }
-  }
+  checkCuda(cudaMemcpyAsync(
+              impl_->device_input, impl_->host_input_pinned, impl_->input_byte_count,
+              cudaMemcpyHostToDevice, impl_->stream),
+            "cudaMemcpyAsync(input)");
   if (!impl_->context->enqueueV3(impl_->stream)) {
     throw std::runtime_error("TensorRtBackend inference failed at enqueueV3");
   }
-
-  struct HostOutput
-  {
-    std::vector<float> float_values;
-    std::vector<std::uint16_t> half_values;
-  };
-  std::vector<HostOutput> host_outputs(impl_->outputs.size());
-  for (std::size_t index = 0; index < impl_->outputs.size(); ++index) {
-    const auto& output = impl_->outputs[index];
-    if (output.data_type == nvinfer1::DataType::kFLOAT) {
-      host_outputs[index].float_values.resize(output.element_count);
-      checkCuda(cudaMemcpyAsync(
-                  host_outputs[index].float_values.data(), output.device_buffer,
-                  output.byte_count, cudaMemcpyDeviceToHost, impl_->stream),
-                "cudaMemcpyAsync(output)");
-    } else {
-      host_outputs[index].half_values.resize(output.element_count);
-      checkCuda(cudaMemcpyAsync(
-                  host_outputs[index].half_values.data(), output.device_buffer,
-                  output.byte_count, cudaMemcpyDeviceToHost, impl_->stream),
-                "cudaMemcpyAsync(output)");
-    }
+  for (const auto& output : impl_->outputs) {
+    checkCuda(cudaMemcpyAsync(
+                output.host_pinned, output.device_buffer, output.byte_count,
+                cudaMemcpyDeviceToHost, impl_->stream),
+              "cudaMemcpyAsync(output)");
   }
-  checkCuda(cudaStreamSynchronize(impl_->stream), "cudaStreamSynchronize");
+
+  if (on_running) {
+    // 异步推理与 DMA 已排入 CUDA stream，在同步等待前把 CPU 窗口让给侧灯条搜索 / 姿态等待。
+    struct StreamSyncGuard
+    {
+      cudaStream_t stream;
+      bool synced{false};
+      ~StreamSyncGuard() noexcept
+      {
+        if (!synced) {
+          (void)cudaStreamSynchronize(stream);
+        }
+      }
+    } sync_guard{impl_->stream};
+    on_running();
+    checkCuda(cudaStreamSynchronize(impl_->stream), "cudaStreamSynchronize");
+    sync_guard.synced = true;
+  } else {
+    checkCuda(cudaStreamSynchronize(impl_->stream), "cudaStreamSynchronize");
+  }
 
   InferenceResult result;
   result.outputs.reserve(impl_->outputs.size());
-  for (std::size_t index = 0; index < impl_->outputs.size(); ++index) {
-    const auto& output = impl_->outputs[index];
+  for (const auto& output : impl_->outputs) {
     InferenceTensor tensor;
     tensor.name = output.name;
     tensor.shape = output.shape;
+    std::vector<float> values(output.element_count);
     if (output.data_type == nvinfer1::DataType::kFLOAT) {
-      tensor.setOwnedData(std::move(host_outputs[index].float_values));
+      std::memcpy(values.data(), output.host_pinned, output.byte_count);
     } else {
-      std::vector<float> values;
-      values.resize(output.element_count);
-      for (std::size_t element = 0; element < output.element_count; ++element) {
-        values[element] = halfToFloat(host_outputs[index].half_values[element]);
-      }
-      tensor.setOwnedData(std::move(values));
+      detail::convertHalfBufferToFloat(
+        static_cast<const std::uint16_t*>(output.host_pinned),
+        values.data(), output.element_count);
     }
+    tensor.setOwnedData(std::move(values));
     result.outputs.push_back(std::move(tensor));
   }
   return result;
 #else
   (void)input;
+  (void)on_running;
   throw std::runtime_error("TensorRT support is not enabled");
 #endif
 }

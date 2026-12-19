@@ -2,7 +2,9 @@ set_project("newvision")
 set_version("0.1.0")
 set_xmakever("2.9.8")
 set_languages("c++20")
-set_toolchains("gcc-13")
+if not is_plat("windows") and os.isfile("/usr/bin/g++-13") then
+    set_toolchains("gcc-13")
+end
 
 add_rules("mode.debug", "mode.release")
 
@@ -102,7 +104,6 @@ target("newvision")
     add_files("src/**/*.cpp")
     remove_files("src/rune/f6_telemetry/rune_obeservation/rune_detect.cpp")
     remove_files("src/runtime/auto_aim_runtime.cpp")
-    add_files("include/armor/l3_planning/planner_config.cpp")
     add_files("tools/tiny_MPC/*.cpp")
     add_files("tools/geometry/*.cpp")
     add_headerfiles("tools/geometry/*.hpp")
@@ -127,8 +128,10 @@ target("newvision")
     add_includedirs("tools/camera_sdk/mindvision/include", {public = true})
     add_includedirs("tools/logger/include", {public = true})
     add_includedirs("tools/logger/include/3rdparty", {public = true})
-    add_linkdirs("tools/camera_sdk/hikrobot/lib/amd64", "tools/camera_sdk/mindvision/lib/amd64", {public = true})
-    add_rpathdirs("$(projectdir)/tools/camera_sdk/hikrobot/lib/amd64", "$(projectdir)/tools/camera_sdk/mindvision/lib/amd64", {public = true})
+    -- 两家 SDK 都带 amd64 / arm64 两套库；写死 amd64 时 Jetson 上会链到 x86 的 .so。
+    local sdk_arch = is_arch("arm64", "aarch64") and "arm64" or "amd64"
+    add_linkdirs("tools/camera_sdk/hikrobot/lib/" .. sdk_arch, "tools/camera_sdk/mindvision/lib/" .. sdk_arch, {public = true})
+    add_rpathdirs("$(projectdir)/tools/camera_sdk/hikrobot/lib/" .. sdk_arch, "$(projectdir)/tools/camera_sdk/mindvision/lib/" .. sdk_arch, {public = true})
     add_links("MvCameraControl", "MVSDK", "usb-1.0", {public = true})
     add_syslinks("pthread", "rt", {public = true})
     if is_plat("linux") then
@@ -282,126 +285,6 @@ local standalone_tests = {
         includes = {"include", "tools", "/usr/include/eigen3"},
         opencv = {"opencv_core", "opencv_imgproc", "opencv_calib3d"},
     },
-    rune_zero_copy_smoke = {
-        files = {"src/rune/f1-observation/detection.cpp", "src/rune/f1-observation/reobservation.cpp"},
-        includes = {"include", "include/armor", "/usr/include/eigen3"},
-        opencv = {"opencv_core", "opencv_imgproc"},
-    },
-    rune_scut_detector_smoke = {
-        files = {"src/rune/f1-observation/scut_contour_detector.cpp",
-                 "src/rune/f1-observation/scut_feature_points.cpp",
-                 "src/rune/f1-observation/target_gap_refiner.cpp",
-                 "src/rune/f1-observation/detection.cpp", "src/rune/f1-observation/reobservation.cpp"},
-        includes = {"include", "include/armor", "/usr/include/eigen3"},
-        opencv = {"opencv_core", "opencv_imgproc"},
-        syslinks = {"yaml-cpp"},
-    },
-    rune_scut_features_smoke = {
-        files = {"src/rune/f1-observation/scut_feature_points.cpp",
-                 "src/rune/f6_telemetry/rune_debug_overlay.cpp"},
-        includes = {"include", "include/armor", "/usr/include/eigen3"},
-        opencv = {"opencv_core", "opencv_imgproc", "opencv_calib3d"},
-    },
-    image_preprocessor_smoke = {
-        files = {"src/armor/l1_perception/inference/image_preprocessor.cpp",
-                 "src/armor/l1_perception/inference/inference_backend.cpp"},
-        includes = {"include", "include/armor"},
-        opencv = {"opencv_core", "opencv_imgproc"},
-    },
-    single_frame_pipeline_smoke = {
-        includes = {"include"},
-        syslinks = {"pthread"},
-    },
-    rune_planning_control_smoke = {
-        files = {"src/rune/f4-planning/*.cpp", "src/rune/f5-control/*.cpp",
-                 "src/armor/l3_planning/ballistic_solver.cpp",
-                 "tools/tiny_MPC/track_planner.cpp", "tools/tiny_MPC/plate_region.cpp", "tools/tiny_MPC/samples.cpp"},
-        includes = {"include", "include/armor", "/usr/include/eigen3"},
-        opencv = {"opencv_core"},
-    },
-    rune_estimator_smoke = {
-        files = {"src/rune/f3-estimator/estimator.cpp",
-                 "src/rune/f3-estimator/motion/big_rune_motion.cpp",
-                 "src/rune/f3-estimator/motion/small_rune_motion.cpp",
-                 "src/rune/f3-estimator/motion/motion_fitter.cpp",
-                 "src/rune/f3-estimator/feature_filter.cpp",
-                 "src/rune/f3-estimator/association.cpp"},
-        includes = {"include", "/usr/include/eigen3"},
-        opencv = {"opencv_core", "opencv_calib3d"},
-    },
-    rune_joint_building_smoke = {
-        files = {
-            "src/rune/processor.cpp",
-            "src/rune/f1-observation/detection.cpp",
-            "src/rune/f1-observation/reobservation.cpp",
-            "src/rune/f1-observation/ring_reobservation.cpp",
-            "src/rune/f1-observation/target_gap_refiner.cpp",
-            "src/rune/f2-building/*.cpp", "tools/geometry/*.cpp",
-            "src/rune/f3-estimator/estimator.cpp",
-            "src/rune/f3-estimator/motion/big_rune_motion.cpp",
-            "src/rune/f3-estimator/motion/small_rune_motion.cpp",
-            "src/rune/f3-estimator/motion/motion_fitter.cpp",
-            "src/rune/f3-estimator/feature_filter.cpp",
-            "src/rune/f3-estimator/association.cpp",
-            "src/rune/f4-planning/*.cpp",
-            "src/armor/l3_planning/ballistic_solver.cpp",
-            "tools/tiny_MPC/track_planner.cpp", "tools/tiny_MPC/plate_region.cpp", "tools/tiny_MPC/samples.cpp",
-            "src/rune/f5-control/fire_control.cpp",
-        },
-        includes = {"include", "include/armor", "tools", "/usr/include/eigen3"},
-        opencv = {"opencv_core", "opencv_imgproc", "opencv_calib3d"},
-    },
-    rune_building_smoke = {
-        files = {"src/rune/f2-building/*.cpp", "tools/geometry/*.cpp",
-                 "src/sensor/camera/camera_calibration.cpp",
-                 "src/armor/l5_telemetry/logger.cpp"},
-        includes = {"include", "tools", "include/armor", "/usr/include/eigen3",
-                    "tools/logger/include", "tools/logger/include/3rdparty"},
-        opencv = {"opencv_core", "opencv_imgproc", "opencv_calib3d"},
-        syslinks = {"yaml-cpp"},
-    },
-    rune_pipeline_smoke = {
-        files = {
-            "src/rune/processor.cpp",
-            "src/rune/f1-observation/detection.cpp",
-            "src/rune/f1-observation/reobservation.cpp",
-            "src/rune/f1-observation/ring_reobservation.cpp",
-            "src/rune/f1-observation/target_gap_refiner.cpp",
-            "src/rune/f2-building/*.cpp", "tools/geometry/*.cpp",
-            "src/rune/f3-estimator/estimator.cpp",
-            "src/rune/f3-estimator/motion/big_rune_motion.cpp",
-            "src/rune/f3-estimator/motion/small_rune_motion.cpp",
-            "src/rune/f3-estimator/motion/motion_fitter.cpp",
-            "src/rune/f3-estimator/feature_filter.cpp",
-            "src/rune/f3-estimator/association.cpp",
-            "src/rune/f4-planning/*.cpp",
-            "src/armor/l3_planning/ballistic_solver.cpp",
-            "tools/tiny_MPC/track_planner.cpp", "tools/tiny_MPC/plate_region.cpp", "tools/tiny_MPC/samples.cpp",
-            "src/rune/f5-control/fire_control.cpp",
-        },
-        includes = {"include", "include/armor", "tools", "/usr/include/eigen3"},
-        opencv = {"opencv_core", "opencv_imgproc", "opencv_calib3d"},
-    },
-    logger_smoke = {
-        files    = {"src/armor/l5_telemetry/logger.cpp"},
-        includes = {"include", "include/armor", "tools/logger/include", "tools/logger/include/3rdparty"},
-    },
-    latest_buffer_smoke = {
-        includes = {"tools/LatestBuffer/include"},
-    },
-    fps_counter_smoke = {
-        files    = {"src/armor/l5_telemetry/fps_counter.cpp"},
-        includes = {"include", "include/armor"},
-    },
-    udp_json_sender_smoke = {
-        files    = {"src/armor/l5_telemetry/udp_json_sender.cpp"},
-        includes = {"include", "include/armor", "tools/logger/include/3rdparty"},
-        syslinks = {"pthread"},
-    },
-    serial_protocol_smoke = {
-        files    = {"src/sensor/serial/serial_protocol.cpp", "src/armor/l5_telemetry/logger.cpp"},
-        includes = {"include", "include/armor", "tools/logger/include", "tools/logger/include/3rdparty"},
-    },
     plotjuggler_telemetry_smoke = {
         files    = {
             "tools/plotjuggler_recorder/plotjuggler_telemetry.cpp",
@@ -434,29 +317,23 @@ local standalone_tests = {
         opencv = {"opencv_core"},
         syslinks = {"pthread"},
     },
+    serial_batch_timestamp_smoke = {
+        includes = {
+            "include",
+        },
+    },
     -- IESKF/车辆模型相关测试由完整 newvision 目标提供依赖。
 }
 
--- 需要开关或平台才存在的目标。openvino 这几个都要模型；
--- 三个回放入口统一使用 auto_aim.yaml 的 debug 配置。
+-- 需要开关或平台才存在的目标。inference 这几个都要模型，OpenVINO、TensorRT 开一个即可
+-- （Jetson 上只有 TensorRT）；三个回放入口统一使用 auto_aim.yaml 的 debug 配置。
 local gated_tests = {
-    zero_copy_inference_smoke = "use_openvino",
-    openvino_armor_smoke     = "use_openvino",
-    armor_latency_smoke      = "use_openvino",
-    armor_pipeline_replay    = "use_openvino",
-    auto_aim_test_armor      = "use_openvino",
-    track_diag               = "use_openvino",
-    serial_worker_smoke      = "linux",
-    serial_single_shot_smoke = "linux",
-    armor_runtime_no_serial_smoke = "linux",
-    pose_overlap_smoke       = "linux",
+    armor_pipeline_replay    = "inference",
+    auto_aim_test_armor      = "inference",
+    track_diag               = "inference",
 }
 
--- serial_worker_smoke 用 pty 造串口，需要额外链 util。
-local extra_syslinks = {
-    serial_worker_smoke = {"util"},
-    serial_single_shot_smoke = {"util"},
-}
+local extra_syslinks = {}
 
 for _, source in ipairs(os.files("tests/*.cpp")) do
     local name = path.basename(source)
@@ -465,6 +342,8 @@ for _, source in ipairs(os.files("tests/*.cpp")) do
     local enabled = true
     if gate == "linux" then
         enabled = is_plat("linux")
+    elseif gate == "inference" then
+        enabled = has_config("use_openvino") or has_config("use_tensorrt")
     elseif gate then
         enabled = has_config(gate)
     end

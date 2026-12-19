@@ -128,7 +128,7 @@ std::optional<EskfTarget> EskfTracker::track(
   return active_.target().snapshot();
 }
 
-// 断流与槽位推进
+// 单个槽：建目标与更新
 void EskfTracker::dropOnGap(TimePoint timestamp)
 {
   if (!last_frame_) {
@@ -152,6 +152,7 @@ void EskfTracker::dropOnGap(TimePoint timestamp)
   }
 }
 
+/// --- 单个槽：建目标与更新 ---
 void EskfTracker::advance(TrackSlot & slot, Frame & frame, std::optional<ArmorName> prefer)
 {
   const bool found =

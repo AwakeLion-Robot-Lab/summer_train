@@ -340,8 +340,6 @@ void testSpinningVehicleEndToEndWithEskf()
   truth[VM::idx::LOG_R1] = std::log(0.26);
   truth[VM::idx::LOG_R2] = std::log(0.26);
   truth[VM::idx::HEIGHT] = 0.05;
-  truth[VM::idx::HEIGHT2] = 0.0;
-  truth[VM::idx::HEIGHT3] = 0.05;
 
   ObsContext obs_ctx;
   obs_ctx.name = ArmorName::Infantry3;
@@ -355,7 +353,6 @@ void testSpinningVehicleEndToEndWithEskf()
   seed.ypr_in_world[0] = truth[VM::idx::ROT_Z];
 
   EskfTargetConfig eskf_cfg;
-  eskf_cfg.robust_corners = false;
   eskf_cfg.sigma_min_px = 0.5;
   eskf_cfg.sigma_along_by_length = 0.0;
   eskf_cfg.sigma_perp_by_length = 0.0;

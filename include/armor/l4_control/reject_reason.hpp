@@ -22,7 +22,7 @@ enum class RejectReason {
   CommandJump,
   // 区域 MPC 当前指令与运动装甲板无安全区交点，例如两板之间的过渡。
   MpcAimOutsidePlate,
-  // 独立安装高度的两倍标准差超出有效受击半高。
+  // 奇偶板高度差的两倍标准差超出有效受击半高。
   HeightUncertain,
   // 锁心等板模式下，当前实际云台角的真实前向弹道未落入扣减弹径后的有效板面。
   PlateHitMiss,

@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <limits>
 #include <utility>
 
 namespace L3Estimation {
@@ -13,23 +12,6 @@ namespace L3Estimation {
 namespace VM = VehicleModel;
 
 namespace {
-// 权重只在本帧先验点计算一次，迭代时保持不变；D R D 保持正定。
-struct WeightedObservation final : VehicleFilter::ObsBase {
-  VehicleObs source;
-  Eigen::VectorXd scales;
-  WeightedObservation(VehicleObs observation, Eigen::VectorXd diagonal)
-    : source(std::move(observation)), scales(std::move(diagonal)) {}
-  int dim() const override { return source->dim(); }
-  void predict(const Eigen::VectorXd& x, Eigen::VectorXd& z) const override {
-    source->predict(x, z);
-  }
-  void residualAndR(const Eigen::VectorXd& z, Eigen::VectorXd& residual,
-                    Eigen::MatrixXd& r) const override {
-    source->residualAndR(z, residual, r);
-    r = scales.asDiagonal() * r * scales.asDiagonal();
-  }
-};
-
 
 double initialRadiusFor(ArmorName name, const EskfTargetConfig & config)
 {
@@ -52,7 +34,6 @@ EskfTarget::EskfTarget(
   name = target_name;
 
   x_.setZero();
-  covariance_.setIdentity();
   x_[VM::idx::CX] = x;
   x_[VM::idx::VYAW] = vyaw;
   x_[VM::idx::ROT_Z] = yaw;
@@ -65,7 +46,6 @@ EskfTarget::EskfTarget(
   if (target_name != ArmorName::Outpost) {
     x_[VM::idx::LOG_R2] = std::log(safe_radius);
     x_[VM::idx::HEIGHT] = height_offset;
-    x_[VM::idx::HEIGHT3] = height_offset;
   }
 
   t_ = TimePoint{};
@@ -97,8 +77,6 @@ void EskfTarget::reset(
   p0.diagonal()[VM::idx::LOG_R1] = p0.diagonal()[VM::idx::P1] =
     p0.diagonal()[VM::idx::P2] = 1.0;
   p0.diagonal()[VM::idx::VYAW] = 100.0;
-  // 未观测的装甲板高度保留独立先验不确定度，观测后由滤波更新收缩。
-  p0.diagonal()[VM::idx::HEIGHT2] = p0.diagonal()[VM::idx::HEIGHT3] = 1.0;
 
   // 由这块板的位姿反推整车位姿：T_car = T_armor · (T_armor^car)⁻¹。
   //
@@ -165,7 +143,6 @@ void EskfTarget::reset(
   last_nis_ = 0.0;
   last_nis_dof_ = 0;
   last_light_residual_ = LightResidual{};
-  last_innovation_ = {};
 }
 
 void EskfTarget::predictEkf(TimePoint timestamp, std::optional<TimePoint> hold_from)
@@ -210,64 +187,10 @@ int EskfTarget::update(
   const std::size_t light_capacity = matched.size() * 2 + matched_lights.size();
   observations.reserve(light_capacity + 1);
   axes.reserve(light_capacity);
-  last_innovation_ = {};
-  last_innovation_.timestamp = timestamp;
-  last_innovation_.armors = static_cast<int>(matched.size());
-  last_innovation_.isolated_lights = static_cast<int>(matched_lights.size());
-  double depth_scale = 1.0;
-
-  // 收敛后对大斜角入/出场板按水平法向余弦连续放大像素方差：
-  // 双板同框时主视角板已提供强约束，对 >38° 副板充分降权以抑制 10 px 端点抖动拉扯；
-  // 仅单板可见时放宽至 >45° 才温和降权，避免高速平移目标跟踪变慢。
-  const bool multi_armor = matched.size() >= 2;
-  const auto obliqueVarianceScale = [&](int armor_id) -> double {
-    if (!converged_) {
-      return 1.0;
-    }
-    const auto pose = VM::armorPose<double>(x_.data(), armor_id, armor_num(), name);
-    const Eigen::Vector2d outward_xy = -pose.linear().col(0).head<2>();
-    const Eigen::Vector2d to_cam_xy =
-      (ctx.camera_in_world.translation() - pose.translation()).head<2>();
-    const double n_norm = outward_xy.norm();
-    const double v_norm = to_cam_xy.norm();
-    if (!std::isfinite(n_norm) || !std::isfinite(v_norm) || n_norm < 1e-6 || v_norm < 1e-6) {
-      return 1.0;
-    }
-    const double cos_yaw = (outward_xy / n_norm).dot(to_cam_xy / v_norm);
-    const double cos_ref = multi_armor ? 0.788010753606722 : 0.7071067811865475;  // cos(38 deg) / cos(45 deg)
-    if (cos_yaw >= cos_ref) {
-      return 1.0;
-    }
-    const double ratio = cos_ref / std::max(cos_yaw, 0.25);
-    return std::min(ratio * ratio, multi_armor ? 10.0 : 4.0);
-  };
 
   const auto addLight = [&](const cv::Point2f & top, const cv::Point2f & bottom, int id,
-                            bool is_left, bool isolated, double oblique_scale) {
-    auto obs = lightObs(ctx, top, bottom, id, is_left, isolated);
-    Eigen::VectorXd residual;
-    Eigen::MatrixXd covariance;
-    filter_->innovation(*obs, residual, covariance);
-    Eigen::VectorXd diagonal = Eigen::VectorXd::Ones(kLightMeasureSize);
-    for (int endpoint = 0; endpoint < 2; ++endpoint) {
-      const auto nis = chi2(residual.segment(endpoint * 2, 2),
-                            covariance.block(endpoint * 2, endpoint * 2, 2, 2));
-      double robust_scale = 1.0;
-      if (config_.robust_corners && converged_ && nis && std::isfinite(*nis)) {
-        robust_scale = std::clamp(*nis / config_.corner_nis_gate,
-                                  1.0, config_.corner_max_variance_scale);
-      }
-      const double scale = std::min(oblique_scale * robust_scale,
-                                    config_.corner_max_variance_scale);
-      diagonal.segment(endpoint * 2, 2).setConstant(std::sqrt(scale));
-      if (!isolated) depth_scale = std::max(depth_scale, scale);
-      last_innovation_.corners.push_back({id, is_left, isolated, endpoint,
-        residual[endpoint * 2], residual[endpoint * 2 + 1],
-        nis.value_or(std::numeric_limits<double>::quiet_NaN()), scale});
-    }
-    if (diagonal.maxCoeff() > 1.0)
-      obs = std::make_shared<WeightedObservation>(std::move(obs), std::move(diagonal));
-    observations.push_back(std::move(obs));
+                            bool is_left, bool isolated) {
+    observations.push_back(lightObs(ctx, top, bottom, id, is_left, isolated));
     axes.push_back(LightAxis{lightDirection(top, bottom), cv::norm(top - bottom)});
   };
 
@@ -275,16 +198,15 @@ int EskfTarget::update(
     // 见过 0 号以外的板就粘滞置位，此后整车 yaw 和第二组半径才真正可观测。
     jumped = jumped || (id != 0);
     last_id = id;
-    const double oblique_scale = obliqueVarianceScale(id);
 
     // 把一块完整板拆成左右两根灯条。角点序是左上、右上、右下、左下，所以
     // 左灯条取 [0]、[3]，右灯条取 [1]、[2]。
-    addLight(armor.points[0], armor.points[3], id, true, false, oblique_scale);
-    addLight(armor.points[1], armor.points[2], id, false, false, oblique_scale);
+    addLight(armor.points[0], armor.points[3], id, true, false);
+    addLight(armor.points[1], armor.points[2], id, false, false);
   }
 
   for (const auto & [id, is_left, light] : matched_lights) {
-    addLight(light.top, light.bottom, id, is_left, true, 1.0);
+    addLight(light.top, light.bottom, id, is_left, true);
   }
 
   // 只有一块完整板时，纯重投影观测在斜视方向容易退化，这里补一维 IPPE 给的
@@ -294,8 +216,7 @@ int EskfTarget::update(
   if (has_depth_diff) {
     observations.push_back(makeDepthObs(
       ctx, matched.front().first, *lights_depth_diff,
-      config_.armor_lights_depth_diff_sigma * std::sqrt(depth_scale)));
-    last_innovation_.depth_variance_scale = depth_scale;
+      config_.armor_lights_depth_diff_sigma));
   }
 
   x_ = filter_->updateMulti(observations);
@@ -387,39 +308,7 @@ int EskfTarget::armor_num() const noexcept
 
 void EskfTarget::predict(double dt)
 {
-  const VM::Motion motion{
-    .dt = dt, .name = name, .outpost_direction = voter_.sign()};
-  if (!filter_ && std::isfinite(dt) && std::abs(dt) > 0.0) {
-    // 快照副本外推时同步按解析 SO(3) 误差状态转移雅可比传播协方差 P' = F P F^T，
-    // 让下游动态瞄点的不确定度随预测时间 dt 真实增长，而非冻结在观测时刻。
-    Covariance F = Covariance::Identity();
-    F(VM::idx::CX, VM::idx::VCX) = dt;
-    F(VM::idx::CY, VM::idx::VCY) = dt;
-    F(VM::idx::CZ, VM::idx::VCZ) = dt;
-    if (!VM::isBase(name)) {
-      const bool outpost_locked = name == ArmorName::Outpost && voter_.sign() != 0;
-      const double omega_z = outpost_locked
-        ? (voter_.sign() > 0 ? VM::kOutpostYawRate : -VM::kOutpostYawRate)
-        : x_[VM::idx::VYAW];
-      const double dphi = omega_z * dt;
-      const double c = std::cos(dphi);
-      const double s = std::sin(dphi);
-      // 右乘扰动下 R exp(δ) exp(ωz dt ez) = R' exp(Rz(-ωz dt) δ) exp(δω dt ez)
-      F(VM::idx::ROT_X, VM::idx::ROT_X) = c;
-      F(VM::idx::ROT_X, VM::idx::ROT_Y) = s;
-      F(VM::idx::ROT_Y, VM::idx::ROT_X) = -s;
-      F(VM::idx::ROT_Y, VM::idx::ROT_Y) = c;
-      if (outpost_locked) {
-        F(VM::idx::VYAW, VM::idx::VYAW) = 0.0;
-      } else {
-        F(VM::idx::ROT_Z, VM::idx::VYAW) = dt;
-      }
-    } else {
-      F(VM::idx::VYAW, VM::idx::VYAW) = 0.0;
-    }
-    covariance_ = F * covariance_ * F.transpose();
-    covariance_ = 0.5 * (covariance_ + covariance_.transpose());
-  }
+  const VM::Motion motion{.dt = dt, .name = name};
   State next;
   motion(x_.data(), next.data());
   x_ = next;
@@ -481,7 +370,6 @@ EskfTarget EskfTarget::snapshot() const
   // 端点残差和 NIS 一样是本帧诊断量，必须跟着副本走：track() 对外返回的就是
   // snapshot，漏掉它 track_diag 的创新列会恒为空。
   copy.last_light_residual_ = last_light_residual_;
-  copy.last_innovation_ = last_innovation_;
   copy.voter_ = voter_;
   // 刻意不复制 filter_：下游拿到的是纯状态副本，外推随便做，不会污染滤波器。
   return copy;

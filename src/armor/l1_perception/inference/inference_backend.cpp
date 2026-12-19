@@ -23,7 +23,7 @@ std::span<std::uint8_t> InferenceInput::resizeOwnedData(std::size_t size)
 }
 
 void InferenceInput::setExternalView(
-    const std::uint8_t* data, std::size_t size, std::shared_ptr<const void> owner)
+  const std::uint8_t* data, std::size_t size, std::shared_ptr<const void> owner)
 {
   if ((data == nullptr && size != 0) || !owner) {
     throw std::invalid_argument("InferenceInput external view requires valid data and owner");
@@ -34,7 +34,9 @@ void InferenceInput::setExternalView(
 
 std::span<const std::uint8_t> InferenceInput::values() const noexcept
 {
-  if (external_owner_) return external_data_;
+  if (external_owner_) {
+    return external_data_;
+  }
   return owned_data_;
 }
 
@@ -53,7 +55,7 @@ std::size_t InferenceInput::elementCount() const noexcept
 
 bool InferenceInput::isConsistent() const noexcept
 {
-  // U8 每个元素正好一个字节。
+  // U8 每个元素正好一个字节，所以元素数必须与当前数据视图长度一致。
   return elementCount() == values().size();
 }
 

@@ -77,8 +77,9 @@ const std::string kCommandLineKeys =
   "{help h usage ? | false | 输出命令行参数说明}"
   "{config | config/auto_aim.yaml | 算法及 debug 配置 yaml}"
   "{calibration c | config/camera_config.yaml | 相机标定 yaml}"
-  "{model m | model/armor_model/yolov5.xml | OpenVINO 装甲板模型}"
-  "{device d | CPU | OpenVINO 推理设备}"
+  "{model m |  | OpenVINO 装甲板模型，留空则沿用 auto_aim.yaml}"
+  "{device d |  | OpenVINO 推理设备，留空则沿用 auto_aim.yaml}"
+  "{no-net-roi | false | 禁用网络跟踪 ROI 与冷启动 ROI（仅用于对比实验）}"
   "{enemy | blue | 敌方颜色：red / blue / any}"
   "{convention | imu | 录像四元数约定：imu / sp}"
   "{serial-config | config/serial_config.yaml | convention=imu 时读 R_imu_barrel}"
@@ -732,21 +733,31 @@ int main(int argc, char** argv)
         " 缺少 T_barrel_camera，PnP 无法给出世界系位姿；"
         "先补标外参，或用 -c=tests/data/sp_auto_aim/camera_calibration.yaml");
 
+    const bool use_net_roi = !cli.get<bool>("no-net-roi");
     runtime::AutoAimConfig detector_config = runtime_config;
-    detector_config.model_path = cli.get<std::string>("model");
-    detector_config.inference.model_path = detector_config.model_path;
-    detector_config.inference_device = cli.get<std::string>("device");
-    detector_config.inference.device = detector_config.inference_device;
+    const std::string model_override = cli.get<std::string>("model");
+    if (!model_override.empty()) {
+      detector_config.model_path = model_override;
+      detector_config.inference.model_path = detector_config.model_path;
+    }
+    const std::string device_override = cli.get<std::string>("device");
+    if (!device_override.empty()) {
+      detector_config.inference_device = device_override;
+      detector_config.inference.device = detector_config.inference_device;
+    }
     // --conf 只为扫阈值实验存在：三道分数门保持一起覆盖。
     const float conf_override = cli.get<float>("conf");
     if (conf_override > 0.0F) {
       detector_config.decoder_thresholds.confidence_threshold = conf_override;
       detector_config.decoder_thresholds.minimum_confidence = conf_override;
       detector_config.decoder_thresholds.nms_score_threshold = conf_override;
+      if (!model_override.empty()) {
+        detector_config.auto_layout = true;
+      }
       std::cout << "检测分数门被 --conf 覆盖为 " << conf_override << '\n';
     }
     L2Perception::ArmorDetector detector =
-      runtime::makeDetector(detector_config, true);
+      runtime::makeDetector(detector_config, !model_override.empty() && !(conf_override > 0.0F));
     require(detector.ready(), "ArmorDetector 未就绪");
 
     const L3Estimation::ArmorConfig & armor_config = runtime_config.armor;
@@ -870,15 +881,37 @@ int main(int argc, char** argv)
       /// 自瞄核心逻辑
 
       const auto detect_start = std::chrono::steady_clock::now();
-      auto armors = detector.detect(img);
-      std::erase_if(armors, [enemy_color](const L2Perception::Armor& armor) {
+      const auto not_enemy = [enemy_color](const L2Perception::Armor& armor) {
         return enemy_color != L2Perception::ArmorColor::Unknown &&
           armor.color != enemy_color;
-      });
+      };
+      // 与实机主循环一致：使用整车先验 ROI、冷启动 ROI 与侧边灯条剖面搜索。
+      const cv::Rect net_roi = use_net_roi
+        ? tracker.netFocusRoi(
+            q_world_barrel, timestamp, img.size(), detector.net_aspect_ratio())
+        : cv::Rect(0, 0, img.cols, img.rows);
+      const auto light_hints = tracker.lightHints(q_world_barrel, timestamp);
+      L2Perception::ArmorFrame detection_frame =
+        detector.detectFrame(img, net_roi, enemy_color, light_hints);
+      std::erase_if(detection_frame.armors, not_enemy);
+      if (use_net_roi) {
+        if (const auto init_roi = tracker.initRoi(
+              detection_frame.armors, q_world_barrel, timestamp, img.size(),
+              detector.net_aspect_ratio())) {
+          L2Perception::ArmorFrame refined =
+            detector.detectFrame(img, *init_roi, enemy_color, light_hints);
+          std::erase_if(refined.armors, not_enemy);
+          if (!refined.armors.empty()) {
+            detection_frame = std::move(refined);
+          }
+        }
+      }
+      auto& armors = detection_frame.armors;
 
       const auto track_start = std::chrono::steady_clock::now();
       solver.set_R_world_barrel(q_world_barrel);
-      const auto target = tracker.track(armors, q_world_barrel, timestamp);
+      const auto target = tracker.track(
+        armors, detection_frame.lights, q_world_barrel, timestamp);
       const auto target_armor_poses = tracker.armorPoses();
       const auto track_end = std::chrono::steady_clock::now();
 
@@ -1334,20 +1367,6 @@ int main(int argc, char** argv)
           data["r"] = tx[8];
           data["last_id"] = target->last_id;
           data["nis"] = target->lastNis();
-          const auto& innovation = target->lastInnovation();
-          const bool updated = innovation.timestamp == timestamp;
-          data["innovation_updated"] = updated;
-          data["matched_armors"] = updated ? innovation.armors : 0;
-          data["isolated_lights"] = updated ? innovation.isolated_lights : 0;
-          data["corner_innovations"] = nlohmann::json::array();
-          if (updated) {
-            for (const auto& corner : innovation.corners)
-              data["corner_innovations"].push_back({
-                {"armor_id", corner.armor_id}, {"is_left", corner.is_left},
-                {"isolated", corner.isolated}, {"endpoint", corner.endpoint},
-                {"du_px", corner.du}, {"dv_px", corner.dv},
-                {"raw_nis", corner.nis}, {"variance_scale", corner.variance_scale}});
-          }
 
           if (ekf_armor_yaw) {
             data["ekf_armor_yaw"] = *ekf_armor_yaw * kRadToDeg;

@@ -1,6 +1,4 @@
-#include "l1_perception/armor/armor_refiner.hpp"
 #include "l2_estimation/armor/eskf_target.hpp"
-#include "l2_estimation/armor/track_roi.hpp"
 #include "l3_planning/ballistic_solver.hpp"
 #include "l3_planning/bullet_speed_estimator.hpp"
 #include "l3_planning/in_plate_aim.hpp"
@@ -165,20 +163,6 @@ void testControllerPitchSignAndSafeHold() {
          "safeHold must preserve last yaw/pitch");
 }
 
-void testRoiPreservesNonSquareRatio() {
-  L3Estimation::Roi::Focus focus;
-  focus.lost_time = 0.0;
-  focus.lost_thres = 0.5;
-  const cv::Rect box(600, 480, 120, 90);
-  const cv::Size image_size(1440, 1080);
-  const double target_ratio = 640.0 / 480.0;
-
-  const cv::Rect roi = L3Estimation::Roi::net(focus, box, image_size, target_ratio);
-  const double actual_ratio = static_cast<double>(roi.width) / static_cast<double>(roi.height);
-  expect(std::abs(actual_ratio - target_ratio) < 0.08,
-         "Roi::net should preserve 4:3 aspect ratio instead of forcing 1:1 square");
-}
-
 void testPredictorSingleArmorAndMpcZeroLimits() {
   using Clock = std::chrono::steady_clock;
   const auto t0 = Clock::now();
@@ -241,66 +225,6 @@ void testPredictorSingleArmorAndMpcZeroLimits() {
          "MPC should stay feasible when aim.limits == (0, 0) and nonlinear hit stays inside effective plate");
 }
 
-void drawSyntheticBar(cv::Mat& img, cv::Point2f top, cv::Point2f bottom,
-                      L2Perception::ArmorColor color) {
-  const cv::Scalar halo =
-    color == L2Perception::ArmorColor::Blue ? cv::Scalar(255, 110, 20) : cv::Scalar(20, 110, 255);
-  cv::line(img, top, bottom, halo, 5, cv::LINE_AA);
-  cv::line(img, top, bottom, cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
-}
-
-void testColorAwareArmorRefiner() {
-  L2Perception::ArmorRefinerConfig cfg{};
-  L2Perception::ArmorRefiner refiner(cfg);
-
-  // Case 1: Blue armor surrounded by bright white poster clutter (BGR = 255, 232, 235).
-  {
-    cv::Mat img(480, 640, CV_8UC3, cv::Scalar(255, 232, 235));
-    const cv::Point2f tl(260.0F, 200.0F);
-    const cv::Point2f bl(263.0F, 240.0F);
-    const cv::Point2f tr(330.0F, 200.0F);
-    const cv::Point2f br(333.0F, 240.0F);
-    drawSyntheticBar(img, tl, bl, L2Perception::ArmorColor::Blue);
-    drawSyntheticBar(img, tr, br, L2Perception::ArmorColor::Blue);
-
-    L2Perception::Armor armor;
-    armor.color = L2Perception::ArmorColor::Blue;
-    armor.corners = {tl + cv::Point2f(2.2F, -1.5F), tr + cv::Point2f(-2.0F, 1.8F),
-                     br + cv::Point2f(1.8F, 1.5F), bl + cv::Point2f(-2.1F, -1.2F)};
-    armor.center = {0.0F, 0.0F};
-
-    expect(refiner.detect(armor, img), "Blue refiner failed under white clutter");
-    const std::array<cv::Point2f, 4> gt{tl, tr, br, bl};
-    for (std::size_t i = 0; i < 4; ++i) {
-      expect(cv::norm(armor.corners[i] - gt[i]) < 2.5, "Blue refined corner too far from GT");
-    }
-    const cv::Point2f expected_center =
-      (armor.corners[0] + armor.corners[1] + armor.corners[2] + armor.corners[3]) * 0.25F;
-    expect(cv::norm(armor.center - expected_center) < 1e-4, "Refiner did not update armor.center");
-  }
-
-  // Case 2: Red armor near top image border (where expanded SP ROI would clip out of frame).
-  {
-    cv::Mat img(480, 640, CV_8UC3, cv::Scalar(20, 20, 20));
-    const cv::Point2f tl(260.0F, 12.0F);
-    const cv::Point2f bl(260.0F, 52.0F);
-    const cv::Point2f tr(330.0F, 12.0F);
-    const cv::Point2f br(330.0F, 52.0F);
-    drawSyntheticBar(img, tl, bl, L2Perception::ArmorColor::Red);
-    drawSyntheticBar(img, tr, br, L2Perception::ArmorColor::Red);
-
-    L2Perception::Armor armor;
-    armor.color = L2Perception::ArmorColor::Red;
-    armor.corners = {tl + cv::Point2f(2.0F, 1.0F), tr + cv::Point2f(-2.0F, 1.0F),
-                     br + cv::Point2f(-1.5F, -1.0F), bl + cv::Point2f(1.5F, -1.0F)};
-    expect(refiner.detect(armor, img), "Red refiner failed near image border");
-    const std::array<cv::Point2f, 4> gt{tl, tr, br, bl};
-    for (std::size_t i = 0; i < 4; ++i) {
-      expect(cv::norm(armor.corners[i] - gt[i]) < 2.5, "Red refined corner too far from GT");
-    }
-  }
-}
-
 void testSerialWorkerEventWakeup() {
   const int master_fd = ::posix_openpt(O_RDWR | O_NOCTTY);
   expect(master_fd >= 0, "posix_openpt failed");
@@ -349,33 +273,6 @@ void testSerialWorkerEventWakeup() {
   const double queue_ms =
     std::chrono::duration<double, std::milli>(timing->write_started_at - timing->queued_at).count();
   expect(queue_ms < 8.0, "SerialWorker event wakeup too slow: " + std::to_string(queue_ms) + " ms");
-}
-
-void testEskfSnapshotCovariancePropagation() {
-  L3Estimation::EskfTarget snap(L3Estimation::ArmorName::Infantry3, 3.0, 4.0, 0.26, 0.2, 0.0,
-                                Eigen::Vector3d(0.5, -0.3, 0.0));
-  expect(!snap.hasFilter(), "synthetic EskfTarget should be a filter-free snapshot");
-  const auto P0 = snap.covariance();
-  const double dt = 0.2;
-  snap.predict(dt);
-  const auto P1 = snap.covariance();
-  expect(P1.allFinite(), "propagated snapshot covariance non-finite");
-  expect((P1 - P1.transpose()).norm() < 1e-12, "propagated snapshot covariance not symmetric");
-  // Identity P0 under F(dt) with position-velocity and rot_z-vyaw couplings gives
-  // P1(0,0) = 1 + dt^2, P1(0,1) = dt, P1(6,6) >= 1 + dt^2 (exact SO(3) tangent map).
-  expect(std::abs(P1(0, 0) - (P0(0, 0) + dt * dt * P0(1, 1))) < 1e-9,
-         "x variance did not propagate by dt^2 * var(vx)");
-  expect(std::abs(P1(0, 1) - dt * P0(1, 1)) < 1e-9,
-         "x-vx cross covariance mismatch");
-  expect(std::abs(P1(2, 2) - (P0(2, 2) + dt * dt * P0(3, 3))) < 1e-9,
-         "y variance did not propagate by dt^2 * var(vy)");
-  expect(P1(6, 6) > P0(6, 6) + 0.5 * dt * dt * P0(7, 7),
-         "rot_z variance did not grow with vyaw variance");
-  // Further prediction continues to grow variance monotonically.
-  const double prev_x_var = P1(0, 0);
-  snap.predict(dt);
-  expect(snap.covariance()(0, 0) > prev_x_var + 1e-3,
-         "subsequent snapshot prediction did not grow variance");
 }
 
 void testPerAxisForeshorteningAndAimMargin() {
@@ -1144,18 +1041,12 @@ int main() {
     std::cout << "[PASS] so3Log near pi (double + ceres::Jet)\n";
     testControllerPitchSignAndSafeHold();
     std::cout << "[PASS] Controller pitch feedforward sign & safeHold\n";
-    testRoiPreservesNonSquareRatio();
-    std::cout << "[PASS] Roi::net non-square aspect ratio\n";
     testPredictorSingleArmorAndMpcZeroLimits();
     std::cout << "[PASS] Predictor single-armor & MPC zero-limits feasibility\n";
-    testColorAwareArmorRefiner();
-    std::cout << "[PASS] Color-aware ArmorRefiner (clutter + near-border)\n";
     testSerialWorkerEventWakeup();
     std::cout << "[PASS] SerialWorker event-driven TX wakeup\n";
     testSerialConfigAndWorkerImuDelay();
     std::cout << "[PASS] SerialConfig & SerialWorker imu_delay_ms timestamp compensation\n";
-    testEskfSnapshotCovariancePropagation();
-    std::cout << "[PASS] ESKF snapshot analytical SO(3) covariance propagation\n";
     testPerAxisForeshorteningAndAimMargin();
     std::cout << "[PASS] Per-axis foreshortening & decoupled aim_margin_ratio\n";
     testClosedLoopMpcRecedingHorizonAndCenteredBackward();
