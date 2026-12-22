@@ -10,6 +10,21 @@ namespace L4Planning {
 
 bool validPlannerConfig(const PlannerConfig& config) noexcept
 {
+  const auto& dw = config.dynamic_window;
+  const bool dynamic_window_valid =
+    std::isfinite(dw.min_window_deg) && dw.min_window_deg >= 0.0
+    && std::isfinite(dw.max_enter_angle_deg) && dw.max_enter_angle_deg > 0.0 && dw.max_enter_angle_deg <= 180.0
+    && std::isfinite(dw.max_leave_angle_deg) && dw.max_leave_angle_deg >= 0.0 && dw.max_leave_angle_deg <= 180.0
+    && std::isfinite(dw.center_lock_collapse_deg) && dw.center_lock_collapse_deg >= 0.0
+    && std::isfinite(dw.max_rate_deg_per_s) && dw.max_rate_deg_per_s >= 0.0
+    && std::isfinite(dw.smooth_tau_s) && dw.smooth_tau_s >= 0.0
+    && std::isfinite(dw.gimbal_response_s) && dw.gimbal_response_s > 0.0
+    && std::isfinite(dw.analytic_vel_budget_rad_s) && dw.analytic_vel_budget_rad_s > 0.0
+    && std::isfinite(dw.analytic_acc_budget_rad_s2) && dw.analytic_acc_budget_rad_s2 > 0.0
+    && std::isfinite(dw.analytic_enter_bias) && dw.analytic_enter_bias >= 0.0 && dw.analytic_enter_bias <= 1.0
+    && std::isfinite(dw.override_enter_deg) && dw.override_enter_deg >= 0.0 && dw.override_enter_deg <= 180.0
+    && std::isfinite(dw.override_leave_deg) && dw.override_leave_deg >= 0.0 && dw.override_leave_deg <= 180.0
+    && std::isfinite(dw.override_wait_deg) && dw.override_wait_deg <= 0.0;
   const bool mpc_valid =
     !config.enable_mpc
     || (std::isfinite(config.yaw_angle_weight)
@@ -72,6 +87,7 @@ bool validPlannerConfig(const PlannerConfig& config) noexcept
     && (!config.enable_air_resistance || has_valid_drag);
 
   return validInPlateAimConfig(config.in_plate_aim)
+         && dynamic_window_valid
          && center_aim_valid
          && config.max_iterations > 0
          && config.fly_time_tolerance.count() > 0

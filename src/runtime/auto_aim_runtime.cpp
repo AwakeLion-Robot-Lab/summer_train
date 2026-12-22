@@ -1404,6 +1404,12 @@ nlohmann::json telemetryFrame(
   data["aim"]["limit_u_mm"] = plan.in_plate_aim.limits.x() * 1e3;
   data["aim"]["limit_v_mm"] = plan.in_plate_aim.limits.y() * 1e3;
   data["aim"]["direction"] = plan.in_plate_aim.direction;
+  data["dyn_win"]["active"] = plan.dynamic_window.active ? 1 : 0;
+  data["dyn_win"]["center_lock"] = plan.dynamic_window.center_lock ? 1 : 0;
+  data["dyn_win"]["enter_deg"] = plan.dynamic_window.enter_angle_rad * kRadToDeg;
+  data["dyn_win"]["leave_deg"] = plan.dynamic_window.leave_angle_rad * kRadToDeg;
+  data["dyn_win"]["wait_deg"] = plan.dynamic_window.wait_phase_rad * kRadToDeg;
+  data["dyn_win"]["swing_amp_deg"] = plan.dynamic_window.swing_amp_rad * kRadToDeg;
 
   // delay: 五段延迟链。绝不合并成一个标量——上车标定 send_to_control 时
   // 要能看出是哪一段在变。

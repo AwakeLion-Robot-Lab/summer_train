@@ -62,6 +62,30 @@ PlannerTuning loadPlannerTuning(const std::string& config_path)
   PlannerTuning tuning;
   PlannerConfig& config = tuning.planner;
 
+  const YAML::Node dynamic_window = root["dynamic_window"];
+  readOptional(dynamic_window, "enable", config.dynamic_window.enable);
+  readOptional(dynamic_window, "model_path", config.dynamic_window.model_path);
+  readOptional(dynamic_window, "min_window_deg", config.dynamic_window.min_window_deg);
+  readOptional(dynamic_window, "max_enter_angle_deg", config.dynamic_window.max_enter_angle_deg);
+  readOptional(dynamic_window, "max_leave_angle_deg", config.dynamic_window.max_leave_angle_deg);
+  readOptional(dynamic_window, "center_lock_collapse_deg", config.dynamic_window.center_lock_collapse_deg);
+  readOptional(dynamic_window, "max_rate_deg_per_s", config.dynamic_window.max_rate_deg_per_s);
+  readOptional(dynamic_window, "smooth_tau_s", config.dynamic_window.smooth_tau_s);
+  readOptional(dynamic_window, "gimbal_response_s", config.dynamic_window.gimbal_response_s);
+  readOptional(dynamic_window, "analytic_vel_budget_rad_s", config.dynamic_window.analytic_vel_budget_rad_s);
+  readOptional(dynamic_window, "analytic_acc_budget_rad_s2", config.dynamic_window.analytic_acc_budget_rad_s2);
+  readOptional(dynamic_window, "analytic_enter_bias", config.dynamic_window.analytic_enter_bias);
+  readOptional(dynamic_window, "override_enable", config.dynamic_window.override_enable);
+  readOptional(dynamic_window, "override_enter_deg", config.dynamic_window.override_enter_deg);
+  readOptional(dynamic_window, "override_leave_deg", config.dynamic_window.override_leave_deg);
+  readOptional(dynamic_window, "override_wait_deg", config.dynamic_window.override_wait_deg);
+  if (dynamic_window && dynamic_window["mode"]) {
+    const auto mode = dynamic_window["mode"].as<std::string>();
+    if (mode == "analytic") config.dynamic_window.mode = DynamicWindowMode::Analytic;
+    else if (mode == "mlp") config.dynamic_window.mode = DynamicWindowMode::Mlp;
+    else throw std::invalid_argument("dynamic_window.mode must be analytic or mlp");
+  }
+
   const YAML::Node latency = root["latency"];
   // 兼容旧的单一 fire_delay_s：先同时写入两档，再由新字段分别覆盖。
   if (latency && latency["fire_delay_s"]) {

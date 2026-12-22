@@ -4,6 +4,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include <array>
+#include <string>
 #include <vector>
 
 namespace L4Planning {
@@ -45,6 +47,62 @@ enum class PlanError : std::uint8_t {
   NotConverged,
   OutOfRange,
   Switching
+};
+
+enum class DynamicWindowMode : std::uint8_t { Analytic, Mlp };
+
+struct DynamicWindowConfig {
+  bool enable{false};
+  DynamicWindowMode mode{DynamicWindowMode::Analytic};
+  std::string model_path{};
+  double min_window_deg{0.0};
+  double max_enter_angle_deg{70.0};
+  double max_leave_angle_deg{45.0};
+  double center_lock_collapse_deg{6.0};
+  double max_rate_deg_per_s{90.0};
+  double smooth_tau_s{0.08};
+  double gimbal_response_s{0.35};
+  double analytic_vel_budget_rad_s{1.2};
+  double analytic_acc_budget_rad_s2{12.0};
+  double analytic_enter_bias{0.62};
+  bool override_enable{false};
+  double override_enter_deg{55.0};
+  double override_leave_deg{35.0};
+  double override_wait_deg{-25.0};
+};
+
+struct DynamicWindow {
+  double enter_angle_rad{0.0};
+  double leave_angle_rad{0.0};
+  double wait_phase_rad{0.0};
+  bool center_lock{false};
+  bool active{false};
+  double swing_amp_rad{0.0};
+};
+
+struct DynamicWindowFeatures {
+  double inv_center_dist{0.0};
+  double mean_radius{0.0};
+  double radius_diff{0.0};
+  double max_height_diff{0.0};
+  double abs_relative_yaw_rate{0.0};
+  double abs_center_bearing_rate{0.0};
+  double radial_velocity{0.0};
+  double geom_half_swing{0.0};
+  double peak_yaw_rate{0.0};
+  double peak_yaw_accel{0.0};
+  double pitch_jump_angle{0.0};
+  double total_time_horizon{0.0};
+  double target_kind{0.0};
+  int armor_count{0};
+  bool is_large_armor{false};
+  [[nodiscard]] std::array<double, 13> packFeatures() const noexcept
+  {
+    return {inv_center_dist, mean_radius, radius_diff, max_height_diff,
+      abs_relative_yaw_rate, abs_center_bearing_rate, radial_velocity,
+      geom_half_swing, peak_yaw_rate, peak_yaw_accel, pitch_jump_angle,
+      total_time_horizon, target_kind};
+  }
 };
 
 // 一次规划实际使用的延迟结果，单位统一为秒。
@@ -226,9 +284,11 @@ struct AimPlan : AimReference {
   bool within_firing_window{false}; // 预计命中时装甲板位于正式射击窗口
   bool fire_permitted{false};  // 稳定跟踪、位于射击窗口内且弹道有效
   bool valid{false};           // 规划结果是否有效
+  DynamicWindow dynamic_window;
 };
 
 struct PlannerConfig {
+  DynamicWindowConfig dynamic_window;
   CenterAimConfig center_aim;
   InPlateAimConfig in_plate_aim;
   int max_iterations{20}; // 单块装甲板最大固定点迭代次数

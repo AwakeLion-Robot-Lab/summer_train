@@ -1,0 +1,159 @@
+# 云台二阶饱和闭环模型参数，角度相关量使用弧度制，时间使用秒。
+# 参数边界受现有日志激励范围约束，最大速度和最大加速度应结合更强激励复核。
+metadata:
+  logs:
+  - gimbal_cmd_20261219_002548_684.csv
+  - gimbal_cmd_20261219_002551_106.csv
+  - gimbal_cmd_20261219_010428_746.csv
+  - gimbal_cmd_20261219_011738_812.csv
+  axes:
+    yaw:
+      segments:
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 307
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 282
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 300
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 305
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 300
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 308
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 308
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 307
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 313
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 312
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 307
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 282
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 300
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 305
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 300
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 308
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 308
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 307
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 313
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 312
+      - log: gimbal_cmd_20261219_010428_746.csv
+        samples: 321
+      - log: gimbal_cmd_20261219_010428_746.csv
+        samples: 307
+      training_samples: 4688
+      validation_samples: 2024
+      training:
+        rmse_deg: 0.1671171517984551
+        p95_abs_error_deg: 0.3515912072449637
+        correlation: 0.9998388856359823
+      validation:
+        rmse_deg: 0.44132411915842185
+        p95_abs_error_deg: 0.8357009834110128
+        correlation: 0.9989496130858534
+      confidence:
+        delay_s: 中等，估计延迟约为 27 ms
+        wn_rad_s_and_zeta: 中等，受模型结构与日志激励共同影响
+        max_vel_rad_s: 受限，日志没有充分覆盖速度饱和区间
+        max_accel_rad_s2: 受限，日志没有充分覆盖加速度饱和区间
+        friction_rad_s2: 较低，与阻尼和未建模摩擦存在耦合
+    pitch:
+      segments:
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 309
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 307
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 282
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 306
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 300
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 305
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 300
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 308
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 308
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 307
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 313
+      - log: gimbal_cmd_20261219_002548_684.csv
+        samples: 312
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 309
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 307
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 282
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 306
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 300
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 305
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 300
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 308
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 308
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 307
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 313
+      - log: gimbal_cmd_20261219_002551_106.csv
+        samples: 312
+      - log: gimbal_cmd_20261219_010428_746.csv
+        samples: 321
+      - log: gimbal_cmd_20261219_010428_746.csv
+        samples: 307
+      - log: gimbal_cmd_20261219_011738_812.csv
+        samples: 335
+      - log: gimbal_cmd_20261219_011738_812.csv
+        samples: 310
+      training_samples: 5999
+      validation_samples: 2588
+      training:
+        rmse_deg: 0.7664443964205992
+        p95_abs_error_deg: 1.9472031324017334
+        correlation: 0.8123859688070226
+      validation:
+        rmse_deg: 0.5755038224481089
+        p95_abs_error_deg: 1.140127547956365
+        correlation: 0.3363696092420373
+      confidence:
+        delay_s: 中等，pitch 的估计值贴近零延迟边界
+        wn_rad_s_and_zeta: 中等，受模型结构与日志激励共同影响
+        max_vel_rad_s: 受限，日志没有充分覆盖速度饱和区间
+        max_accel_rad_s2: 受限，日志没有充分覆盖加速度饱和区间
+        friction_rad_s2: 较低，与阻尼和未建模摩擦存在耦合
+yaw:
+  delay_s: 0.020905877588083852
+  wn_rad_s: 10.070994774207563
+  zeta: 1.779385369833543
+  max_vel_rad_s: 13.852480383196436
+  max_accel_rad_s2: 99.17680538058374
+  friction_rad_s2: 0.207922394360203
+pitch:
+  delay_s: 0.005649127544318248
+  wn_rad_s: 18.546624076671748
+  zeta: 1.4111537898761415
+  max_vel_rad_s: 6.033086744704272
+  max_accel_rad_s2: 75.96763512055082
+  friction_rad_s2: 0.24999999999999997

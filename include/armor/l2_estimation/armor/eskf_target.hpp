@@ -319,6 +319,20 @@ public:
     return filter_ ? filter_->covariance() : covariance_;
   }
 
+  void setSyntheticCovariance(const Filter::MatrixXX & cov) noexcept
+  {
+    if (!filter_) covariance_ = cov;
+  }
+
+  void setSyntheticRadius2(double radius2) noexcept
+  {
+    if (!filter_ && name != ArmorName::Outpost) {
+      const double safe_r2 = std::clamp(
+        radius2, VehicleModel::kMinArmorRadius, VehicleModel::kMaxArmorRadius);
+      x_[VehicleModel::idx::LOG_R2] = std::log(safe_r2);
+    }
+  }
+
   /**
    * @brief 状态对应的时刻
    * @return 时刻
@@ -450,6 +464,11 @@ private:
 
   /// 累计吸收的观测块数，用于判断收敛
   int update_count_{0};
+
+  // 横向减速判断只使用成功更新的速度修正，单位依次为时间点、m/s、s。
+  TimePoint last_update_time_{};
+  double lateral_correction_{0.0};
+  double maneuver_time_left_{0.0};
 
   /// 最近一次更新的 NIS
   double last_nis_{0.0};

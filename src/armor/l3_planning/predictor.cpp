@@ -63,7 +63,7 @@ constexpr double kPi = 3.14159265358979323846;
   const L3Estimation::TargetState& target, TimePoint prediction_time)
 {
   auto predicted = target;
-  auto filter = *target.filter_state;
+  auto& filter = *predicted.filter_state;
   filter.predict(prediction_time);
   const auto& raw = filter.rawState();
   namespace VM = L3Estimation::VehicleModel;
@@ -100,7 +100,6 @@ constexpr double kPi = 3.14159265358979323846;
   predicted.covariance =
     jacobian * filter.covariance() * jacobian.transpose();
   predicted.timestamp = prediction_time;
-  predicted.filter_state = std::move(filter);
   return predicted;
 }
 
@@ -143,25 +142,31 @@ L3Estimation::TargetState Predictor::predict(const L3Estimation::TargetState& ta
 
 PredictionResult Predictor::predict(const PredictionRequest& request) const
 {
+  return predictAt(request.target, request.target_time, request.only_armor_id);
+}
+
+PredictionResult Predictor::predictAt(
+  const L3Estimation::TargetState& target, TimePoint target_time,
+  std::optional<int> only_armor_id) const
+{
   PredictionResult result;
-  if (!validTargetState(request.target)
-      || request.target_time < request.target.timestamp) {
-    result.predicted_vehicle = request.target;
+  if (!validTargetState(target) || target_time < target.timestamp) {
+    result.predicted_vehicle = target;
     return result;
   }
 
   const double dt = std::chrono::duration<double>(
-    request.target_time - request.target.timestamp).count();
+    target_time - target.timestamp).count();
   if (!std::isfinite(dt)) {
-    result.predicted_vehicle = request.target;
+    result.predicted_vehicle = target;
     return result;
   }
 
-  result.predicted_vehicle = request.target.filter_state
-    ? predictFilter(request.target, request.target_time)
-    : predict(request.target, dt);
+  result.predicted_vehicle = target.filter_state
+    ? predictFilter(target, target_time)
+    : predict(target, dt);
   // 对外结果精确标记为调用者请求的绝对命中时刻。
-  result.predicted_vehicle.timestamp = request.target_time;
+  result.predicted_vehicle.timestamp = target_time;
   if (!validTargetState(result.predicted_vehicle)) {
     return result;
   }
@@ -169,11 +174,11 @@ PredictionResult Predictor::predict(const PredictionRequest& request) const
   const int armor_count = result.predicted_vehicle.armor_count;
   int begin_id = 0;
   int end_id = armor_count;
-  if (request.only_armor_id) {
-    if (*request.only_armor_id < 0 || *request.only_armor_id >= armor_count) {
+  if (only_armor_id) {
+    if (*only_armor_id < 0 || *only_armor_id >= armor_count) {
       return result;
     }
-    begin_id = *request.only_armor_id;
+    begin_id = *only_armor_id;
     end_id = begin_id + 1;
   }
   result.armor_candidates.reserve(static_cast<std::size_t>(end_id - begin_id));
@@ -225,7 +230,7 @@ PredictionResult Predictor::predict(const PredictionRequest& request) const
         vehicle_velocity + omega_world.cross(pose.translation() - vehicle_center);
       armor.rotation_world = pose.linear();
       armor.yaw_world = L6Telemetry::rotationToYpr(pose.linear()).x();
-      armor.timestamp = request.target_time;
+      armor.timestamp = target_time;
       armor.valid = armor.position_world.allFinite()
                     && armor.velocity_world.allFinite()
                     && armor.rotation_world.allFinite()
@@ -251,7 +256,7 @@ PredictionResult Predictor::predict(const PredictionRequest& request) const
     const double tilt = L3Estimation::armorPitchOf(
       static_cast<L3Estimation::ArmorName>(armor.robot_id));
     armor.rotation_world = L3Estimation::VehicleModel::rotationZY(armor_yaw, tilt);
-    armor.timestamp = request.target_time;
+    armor.timestamp = target_time;
     armor.valid =
       armor.position_world.allFinite() && armor.velocity_world.allFinite();
     result.armor_candidates.push_back(armor);

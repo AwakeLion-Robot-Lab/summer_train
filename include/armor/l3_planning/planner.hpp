@@ -4,8 +4,10 @@
 #include "l2_estimation/target_state.hpp"
 #include "l3_planning/ballistic_solver.hpp"
 #include "l3_planning/latency_compensator.hpp"
+#include "l3_planning/dynamic_window_policy.hpp"
 #include "l3_planning/predictor.hpp"
 #include "l3_planning/state.hpp"
+#include "l3_planning/tiny_mpc.hpp"
 #include "l3_planning/types.hpp"
 
 #include <Eigen/Geometry>
@@ -22,6 +24,8 @@ struct PlannerContext {
   Eigen::Isometry3d T_barrel_world{Eigen::Isometry3d::Identity()};
   PlannerConfig config;                // 迭代、弹道和轨迹配置
   ArmorScoreWeights armor_score_weights; // 多装甲板评分权重
+  std::optional<DynamicWindow> dynamic_window;
+  bool hold_armor{false};
   // Q_facing 的平滑归一化区间，单位 degree。
   double facing_angle_good{5.0};  // 小于该角度时评分为 1
   double facing_angle_bad{25.0};  // 大于该角度时评分为 0
@@ -64,9 +68,15 @@ private:
     const PlannerConfig& config);
 
   PlannerConfig config_; // 当前 Planner 使用的模型和收敛参数
+  DynamicWindowPolicy dynamic_window_policy_;
+  std::optional<TimePoint> last_window_timestamp_;
+  TinyMpcYawHistory yaw_history_;
   ArmorTrackingState tracking_state_;
   InPlateAimState aim_state_;
   bool center_aim_engaged_{false};
+  bool was_gap_waiting_{false};
+  bool holding_armor_{false};
+  int spin_confirmations_{0};
   std::optional<L3Estimation::TargetState> last_target_;
   std::optional<TimePoint> last_observation_timestamp_;
   int target_lost_frames_{0};

@@ -200,6 +200,8 @@ void testPredictorSingleArmorAndMpcZeroLimits() {
   // Verify MPC succeeds even when uncertainty shrinks aim.limits to (0, 0).
   target.covariance = L3Estimation::StateCovariance::Identity() * 0.05;
   auto tuning = L4Planning::loadPlannerTuning("config/planner_config.yaml");
+  // 先验证有效板面上的零偏移约束，再验证窄窗等待阶段。
+  tuning.planner.dynamic_window.enable = false;
   tuning.planner.enable_mpc = true;
   tuning.planner.in_plate_aim.enable = true;
   tuning.planner.in_plate_aim.mode = L4Planning::InPlateAimMode::Mpc;
@@ -223,6 +225,14 @@ void testPredictorSingleArmorAndMpcZeroLimits() {
   expect(plan.in_plate_aim.limits.norm() < 1e-9, "expected zero in_plate_aim limits under high covariance");
   expect(plan.using_MPC && plan.mpc_aim_feasible,
          "MPC should stay feasible when aim.limits == (0, 0) and nonlinear hit stays inside effective plate");
+  ctx.config.dynamic_window.enable = true;
+  L4Planning::Planner dynamic_planner(ctx.config);
+  const auto dynamic = dynamic_planner.plan(target, robot, ctx);
+  expect(dynamic.valid && dynamic.using_MPC && dynamic.dynamic_window.active,
+         "dynamic MPC failed with high covariance");
+  expect(dynamic.in_plate_aim.limits.isZero() &&
+         (!dynamic.fire_permitted || (dynamic.within_firing_window && dynamic.mpc_aim_feasible)),
+         "dynamic MPC violated plate constraints");
 }
 
 void testSerialWorkerEventWakeup() {
@@ -359,6 +369,8 @@ void testClosedLoopMpcRecedingHorizonAndCenteredBackward() {
   tuning.planner.in_plate_aim.enable = true;
   tuning.planner.in_plate_aim.mode = L4Planning::InPlateAimMode::Mpc;
   tuning.planner.mpc_closed_loop = true;
+  // 本用例验证实体板内的可移动区域，固定选板窗口以独立于现场锁心策略。
+  tuning.planner.dynamic_window.enable = false;
 
   L4Planning::PlannerContext ctx;
   ctx.config = tuning.planner;

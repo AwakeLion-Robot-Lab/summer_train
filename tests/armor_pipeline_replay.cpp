@@ -6,17 +6,182 @@
 #undef main
 
 #include <bit>
+#include <fstream>
+#include <filesystem>
 #include <iostream>
 #include <numeric>
 
 namespace {
 struct ReplayPose {
+  Eigen::Quaterniond pose{Eigen::Quaterniond::Identity()};
   std::optional<Eigen::Quaterniond> roiPosePreview(Clock::time_point) const { return std::nullopt; }
   bool waitPoseUntil(Clock::time_point, Clock::time_point) const { return true; }
   std::optional<Eigen::Quaterniond> gimbalPoseAt(Clock::time_point) const {
-    return Eigen::Quaterniond::Identity();
+    return pose;
   }
 };
+
+// 同一帧只执行一次检测和滤波，两个规划器独立维护跨帧状态。
+void compareWindows(cv::VideoCapture& video, std::filesystem::path path,
+                    const runtime::AutoAimConfig& config,
+                    const L1Sensor::CameraCalibration& calibration,
+                    const L4Planning::PlannerTuning& tuning, int stop_frame) {
+  std::ifstream poses(path.replace_extension(".txt"));
+  const auto rotation = L1Sensor::loadSerialConfig("config/serial_config.yaml").R_imu_barrel;
+  auto detector = runtime::makeDetector(config);
+  std::optional<L3Estimation::EskfTracker> tracker;
+  tracker.emplace(calibration, config.armor, config.ieskf_tracker, config.ieskf_target);
+  L4Planning::PlannerContext ctx;
+  ctx.config = tuning.planner;
+  ctx.latency = tuning.latency;
+  ctx.armor_score_weights = tuning.armor_score_weights;
+  ctx.facing_angle_good = tuning.facing_angle_good;
+  ctx.facing_angle_bad = tuning.facing_angle_bad;
+  std::array<L4Planning::Planner, 2> planners;
+  std::array<std::vector<double>, 2> durations;
+  std::array<int, 2> valid{};
+  std::array<std::optional<double>, 2> last_yaw{};
+  std::array<double, 2> last_delta{}, max_reversal{};
+  std::array<int, 2> reversals{};
+  std::array<int, 2> previous_id{-1, -1}, older_id{-1, -1}, switch_backs{};
+  int frames = 0, lost = 0, active = 0, switches = 0, violations = 0;
+  std::optional<L4Planning::DynamicWindow> previous;
+  double last_time = -1.0;
+  Eigen::Vector3d max_step = Eigen::Vector3d::Zero();
+  cv::Mat stopped;
+  ReplayPose stopped_pose;
+  std::array<int, 2> changes{}, settled{}, last_plate{-1, -1};
+  std::array<double, 2> min_yaw{1e9, 1e9}, max_yaw{-1e9, -1e9};
+  int dual = 0;
+  while (true) {
+    ArmorVisionPacket packet;
+    if (!stopped.empty()) {
+      if (frames > stop_frame + 160) break;
+      packet.image = stopped.clone();
+    } else if (!video.read(packet.image)) break;
+    double t, w, x, y, z;
+    if (!(poses >> t >> w >> x >> y >> z) || !std::isfinite(t) || t <= last_time)
+      throw std::runtime_error("录像姿态或时间戳无效");
+    ReplayPose source;
+    source.pose = Eigen::Quaterniond(w, x, y, z);
+    if (!source.pose.coeffs().allFinite() || source.pose.squaredNorm() < 1e-12)
+      throw std::runtime_error("录像四元数无效");
+    if (!rotation.isIdentity(0.0))
+      source.pose = Eigen::Quaterniond(source.pose.toRotationMatrix() * rotation);
+    // 复用同一曝光图像与姿态，按原始时间间隔模拟突然停转。
+    if (frames == stop_frame) {
+      stopped = packet.image.clone();
+      stopped_pose = source;
+    } else if (!stopped.empty()) {
+      source = stopped_pose;
+    }
+    packet.timing.captured_at = Clock::time_point(std::chrono::seconds(1000)) +
+      std::chrono::microseconds(static_cast<long long>(t * 1e6));
+    packet.timing.ready_at = Clock::now();
+    auto& state = packet.state.emplace();
+    state.enemy_color = L1Sensor::EnemyColor::Blue;
+    state.mode = L1Sensor::WorkMode::AutoAim;
+    state.bullet_speed = tuning.default_bullet_speed;
+    state.timestamp = packet.timing.captured_at;
+    const auto angles = L6Telemetry::eulers(source.pose.toRotationMatrix(), 2, 1, 0);
+    state.rpy.yaw = angles[0];
+    state.rpy.pitch = angles[1];
+    state.rpy.roll = angles[2];
+    processArmorVision(packet, detector, tracker, source, true, 20);
+    const bool steady = !stopped.empty() && frames > stop_frame + 60;
+    if (steady && packet.perception.armors.size() >= 2) ++dual;
+    lost += packet.track_state == L3Estimation::TrackState::TempLost;
+    const auto target = runtime::toL4TargetState(packet.target);
+    ctx.planning_time = state.timestamp;
+    for (int j = 0; j < 2; ++j) {
+      const int mode = (frames + j) % 2;
+      ctx.config.dynamic_window.enable = mode == 1;
+      const auto start = Clock::now();
+      const auto plan = planners[mode].plan(target, state, ctx);
+      const auto ms = milliseconds(Clock::now(), start);
+      if (target) durations[mode].push_back(ms);
+      valid[mode] += plan.valid;
+      // 连续三帧反向摆动，取往返两次位移中较小的一次，排除单向跟随。
+      if (plan.valid && last_yaw[mode] && t - last_time <= 0.03) {
+        const double delta = std::remainder(plan.yaw - *last_yaw[mode], 2 * std::numbers::pi)
+          * 180.0 / std::numbers::pi;
+        if (delta * last_delta[mode] < 0.0) {
+          const double swing = std::min(std::abs(delta), std::abs(last_delta[mode]));
+          max_reversal[mode] = std::max(max_reversal[mode], swing);
+          reversals[mode] += swing > 0.2;
+          if (swing > 0.2 && older_id[mode] == plan.armor_id
+              && previous_id[mode] != plan.armor_id) ++switch_backs[mode];
+          if (swing > 0.2 && mode && target) {
+            std::cout << "reversal frame=" << frames << " ids=" << older_id[mode]
+                      << ',' << previous_id[mode] << ',' << plan.armor_id
+                      << " deg=" << swing << " rate=" << target->yaw_rate
+                      << " mpc=" << plan.using_MPC << " matches=" << packet.match_count << '\n';
+          }
+        }
+        last_delta[mode] = delta;
+      } else {
+        last_delta[mode] = 0;
+      }
+      if (plan.valid) last_yaw[mode] = plan.yaw;
+      else last_yaw[mode].reset();
+      older_id[mode] = previous_id[mode];
+      previous_id[mode] = plan.armor_id;
+      if (steady && plan.valid) {
+        if (last_plate[mode] >= 0 && plan.armor_id != last_plate[mode]) ++changes[mode];
+        last_plate[mode] = plan.armor_id;
+        settled[mode] += plan.tracked_ready;
+        min_yaw[mode] = std::min(min_yaw[mode], plan.yaw);
+        max_yaw[mode] = std::max(max_yaw[mode], plan.yaw);
+      }
+      if (!mode) continue;
+      const auto& win = plan.dynamic_window;
+      if (!win.active) {
+        previous.reset();
+        continue;
+      }
+      ++active;
+      if (previous) {
+        const Eigen::Vector3d delta = Eigen::Vector3d(
+          win.enter_angle_rad - previous->enter_angle_rad,
+          win.leave_angle_rad - previous->leave_angle_rad,
+          win.wait_phase_rad - previous->wait_phase_rad).cwiseAbs() * (180.0 / std::numbers::pi);
+        if (!delta.allFinite()) throw std::runtime_error("窗口角度无效");
+        max_step = max_step.cwiseMax(delta);
+        switches += win.center_lock != previous->center_lock;
+        violations += delta.maxCoeff() > (t - last_time + 1e-6) *
+          ctx.config.dynamic_window.max_rate_deg_per_s + 1e-8;
+      }
+      previous = win;
+    }
+    ++frames;
+    last_time = t;
+  }
+  if (!active || !valid[0] || !valid[1] || durations[0].empty())
+    throw std::runtime_error("录像未覆盖动态窗口规划");
+  if (stop_frame >= 0) {
+    if (frames != stop_frame + 161 || last_plate[0] < 0 || last_plate[1] < 0)
+      throw std::runtime_error("停转测试缺少有效帧");
+    std::cout << "stop=" << stop_frame << " dual=" << dual << " drops=" << tracker->dropCount();
+    for (int mode : {0, 1}) {
+      std::cout << (mode ? " dynamic" : " fixed") << "_changes=" << changes[mode]
+                << " ready=" << settled[mode] << " yaw_pp_deg="
+                << (max_yaw[mode] - min_yaw[mode]) * 180.0 / std::numbers::pi;
+    }
+    std::cout << '\n';
+  }
+  std::cout << path.stem() << " frames=" << frames << " temp_lost=" << lost
+            << " drops=" << tracker->dropCount() << " active=" << active << " center_switches=" << switches
+            << " max_step_deg=" << max_step.transpose() << " rate_violations=" << violations;
+  for (int mode : {0, 1}) {
+    auto& d = durations[mode];
+    std::sort(d.begin(), d.end());
+    std::cout << (mode ? " dynamic" : " fixed") << "_p95_ms="
+              << d[static_cast<std::size_t>(std::ceil(0.95 * d.size())) - 1]
+              << " valid=" << valid[mode] << " reversals=" << reversals[mode]
+              << " switch_backs=" << switch_backs[mode] << " max_reversal_deg=" << max_reversal[mode];
+  }
+  std::cout << '\n';
+}
 
 struct ReplaySummary {
   std::uint64_t hash{14695981039346656037ULL};
@@ -155,12 +320,17 @@ ReplaySummary replay(const std::vector<cv::Mat>& images, double fps,
 int main(int argc, char** argv) {
   try {
     auto config = runtime::loadAutoAimConfig("config/auto_aim.yaml");
-    if (argc > 2) config.inference.device = argv[2];
+    const bool compare = argc > 2 && std::string_view(argv[2]) == "--compare-windows";
+    if (argc > 2 && !compare) config.inference.device = argv[2];
     auto tuning = L4Planning::loadPlannerTuning("config/planner_config.yaml");
     runtime::applyHeavyModeOverrides(config, tuning, config.fire);
     const auto calibration = L1Sensor::loadCameraCalibration(
       YAML::LoadFile("config/camera_config.yaml")["calibration"], "replay");
     cv::VideoCapture video(argc > 1 ? argv[1] : "video/3m_run_mid.avi");
+    if (compare) {
+      compareWindows(video, argv[1], config, calibration, tuning, argc > 3 ? std::stoi(argv[3]) : -1);
+      return 0;
+    }
     double fps = video.get(cv::CAP_PROP_FPS);
     if (!std::isfinite(fps) || fps <= 0) throw std::runtime_error("invalid video fps");
     std::vector<cv::Mat> images;

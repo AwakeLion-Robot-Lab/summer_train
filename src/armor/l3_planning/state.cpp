@@ -193,6 +193,16 @@ SelectionResult Planner::selectArmor(
       }
 
       case ArmorTrackingPhase::Tracking: {
+        if (was_gap_waiting_) {
+          const auto* next = bestScoredCandidate(request.candidates, std::nullopt, true);
+          tracking_state_.score_candidate_id.reset();
+          tracking_state_.score_stable_frames = 0;
+          if (next && request.observation_fresh && aimSettled(*next, config)) {
+            tracking_state_.current_armor_id = next->armor.armor_id;
+            return finish(next, true, SelectionReason::LockConfirmed);
+          }
+          return begin_switch(next, SelectionReason::SwitchToCandidate);
+        }
         const ArmorCandidate* current = findCandidate(
           request.candidates,
           tracking_state_.current_armor_id,
@@ -246,6 +256,11 @@ SelectionResult Planner::selectArmor(
           return finish(current, false, SelectionReason::KeepCurrent);
         }
 
+        if (holding_armor_) {
+          tracking_state_.score_candidate_id.reset();
+          tracking_state_.score_stable_frames = 0;
+          return finish(current, request.observation_fresh, SelectionReason::KeepCurrent);
+        }
         const ArmorCandidate* best = bestScoredCandidate(
           request.candidates,
           tracking_state_.current_armor_id,
@@ -477,6 +492,12 @@ SelectionResult Planner::selectCenterTarget(
     }
 
     case ArmorTrackingPhase::Tracking: {
+      if (was_gap_waiting_ && (!settled || !observation_fresh)) {
+        tracking_state_.next_armor_id = candidate.armor.armor_id;
+        tracking_state_.next_stable_frames = 0;
+        set_phase(ArmorTrackingPhase::Switching);
+        return finish(&candidate, false, SelectionReason::SwitchToCandidate);
+      }
       // 锁心模式锁定的是整车中心，装甲板轮换经过中心线时不触发切板断火。
       tracking_state_.current_armor_id = candidate.armor.armor_id;
       return finish(&candidate, observation_fresh, SelectionReason::KeepCurrent);

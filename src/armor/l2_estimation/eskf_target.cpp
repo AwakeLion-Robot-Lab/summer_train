@@ -1,5 +1,6 @@
 #include "l2_estimation/armor/eskf_target.hpp"
 
+#include "l5_telemetry/logger.hpp"
 #include "l5_telemetry/math.hpp"
 
 #include <algorithm>
@@ -12,6 +13,28 @@ namespace L3Estimation {
 namespace VM = VehicleModel;
 
 namespace {
+
+constexpr double kMaxManeuverGap = 0.05;       // s
+constexpr double kCorrectionMemory = 0.12;     // s
+constexpr double kSpeedCorrectionLimit = 0.08; // m/s
+constexpr double kBrakingThreshold = 0.16;     // m/s
+constexpr double kMaxLateralAcceleration = 4.0; // m/s²
+
+Eigen::Vector2d lateralDirection(const EskfTarget::State & x)
+{
+  const Eigen::Vector2d tangent{-x[VM::idx::CY], x[VM::idx::CX]};
+  return tangent.normalized();
+}
+
+bool validVehicleState(const EskfTarget::State & state, ArmorName name)
+{
+  const auto validRadius = [](double log_radius) {
+    const double radius = std::exp(log_radius);
+    return radius >= VM::kMinArmorRadius && radius <= VM::kMaxArmorRadius;
+  };
+  return state.allFinite() && validRadius(state[VM::idx::LOG_R1])
+    && (name == ArmorName::Outpost || validRadius(state[VM::idx::LOG_R2]));
+}
 
 double initialRadiusFor(ArmorName name, const EskfTargetConfig & config)
 {
@@ -138,6 +161,9 @@ void EskfTarget::reset(
   jumped = false;
   last_id = 0;
   update_count_ = 0;
+  last_update_time_ = timestamp;
+  lateral_correction_ = 0.0;
+  maneuver_time_left_ = 0.0;
   // 本帧诊断量属于上一次更新；重新初始化的这一帧没有更新，不清掉的话下游会把
   // 旧目标的残差当成新目标的读出去。
   last_nis_ = 0.0;
@@ -168,6 +194,23 @@ void EskfTarget::predictEkf(TimePoint timestamp, std::optional<TimePoint> hold_f
   });
 
   x_ = filter_->predict();
+  if (t_ != last_update_time_ || dt > kMaxManeuverGap || dt < 0.0) {
+    lateral_correction_ = 0.0;
+    maneuver_time_left_ = 0.0;
+  }
+  if (maneuver_time_left_ > 0.0 && motion_dt > 0.0) {
+    // 将近期持续的速度修正作为下一帧的已知输入，限幅后只作用于水平切向。
+    // 校正时间为 40 ms，外部快照继续按匀速模型外推。
+    const double acceleration = std::clamp(
+      lateral_correction_ / 0.04, -kMaxLateralAcceleration, kMaxLateralAcceleration);
+    const Eigen::Vector2d dv = lateralDirection(x_) * motion_dt * acceleration;
+    x_[VM::idx::CX] += 0.5 * motion_dt * dv.x();
+    x_[VM::idx::CY] += 0.5 * motion_dt * dv.y();
+    x_[VM::idx::VCX] += dv.x();
+    x_[VM::idx::VCY] += dv.y();
+    filter_->setState(x_);
+    maneuver_time_left_ = std::max(0.0, maneuver_time_left_ - dt);
+  }
   t_ = timestamp;
 }
 
@@ -195,10 +238,6 @@ int EskfTarget::update(
   };
 
   for (const auto & [id, armor] : matched) {
-    // 见过 0 号以外的板就粘滞置位，此后整车 yaw 和第二组半径才真正可观测。
-    jumped = jumped || (id != 0);
-    last_id = id;
-
     // 把一块完整板拆成左右两根灯条。角点序是左上、右上、右下、左下，所以
     // 左灯条取 [0]、[3]，右灯条取 [1]、[2]。
     addLight(armor.points[0], armor.points[3], id, true, false);
@@ -219,7 +258,45 @@ int EskfTarget::update(
       config_.armor_lights_depth_diff_sigma));
   }
 
-  x_ = filter_->updateMulti(observations);
+  // 观测更新可能同时改变状态和协方差。整帧通过检查后再提交，拒绝时沿用本帧预测。
+  auto proposed = *filter_;
+  const auto next = proposed.updateMulti(observations);
+  const auto & p = proposed.covariance();
+  if (!validVehicleState(next, name) || !p.allFinite() || (p.diagonal().array() < 0).any()) {
+    L6Telemetry::logWarn(
+      "EskfTarget 拒绝异常观测更新，板数", matched.size(),
+      "半径", std::exp(next[VM::idx::LOG_R1]), std::exp(next[VM::idx::LOG_R2]),
+      "角速度", next[VM::idx::VYAW], "协方差最小对角元", p.diagonal().minCoeff());
+    return 0;
+  }
+  const double dt = std::chrono::duration<double>(timestamp - last_update_time_).count();
+  if (converged_ && !VM::yawOnlyTarget(name) && dt > 0.0 && dt <= kMaxManeuverGap) {
+    const auto axis = lateralDirection(x_);
+    const auto speed = [&](const State & s) {
+      return axis.dot(Eigen::Vector2d{s[VM::idx::VCX], s[VM::idx::VCY]});
+    };
+    const double prior = speed(x_);
+    const double correction = speed(next) - prior;
+    // 单帧速度突变不足以触发，切板和短时误关联也可能引入瞬时偏差。
+    const double previous = lateral_correction_;
+    lateral_correction_ = std::exp(-dt / kCorrectionMemory) * previous
+      + std::clamp(correction, -kSpeedCorrectionLimit, kSpeedCorrectionLimit);
+    if (previous * lateral_correction_ <= 0.0) maneuver_time_left_ = 0.0;
+    if (std::abs(prior) > 0.12 && std::abs(lateral_correction_) > kBrakingThreshold
+        && prior * lateral_correction_ < 0.0 && prior * correction < 0.0) {
+      maneuver_time_left_ = 2.0 * kCorrectionMemory;
+    }
+  } else {
+    lateral_correction_ = 0.0;
+    maneuver_time_left_ = 0.0;
+  }
+  last_update_time_ = timestamp;
+  *filter_ = std::move(proposed);
+  x_ = next;
+  for (const auto & match : matched) {
+    jumped = jumped || match.first != 0;
+  }
+  last_id = matched.back().first;
   t_ = timestamp;
 
   // 先验线性化点上的创新量（滤波器在第 0 轮迭代记下），两个诊断量都从它来。
@@ -339,17 +416,7 @@ std::vector<Eigen::Vector4d> EskfTarget::armor_xyza_list() const
 
 bool EskfTarget::diverged() const
 {
-  const double r1 = std::exp(x_[VM::idx::LOG_R1]);
-  if (!std::isfinite(r1) || r1 < VM::kMinArmorRadius || r1 > VM::kMaxArmorRadius) {
-    return true;
-  }
-  if (name != ArmorName::Outpost) {
-    const double r2 = std::exp(x_[VM::idx::LOG_R2]);
-    if (!std::isfinite(r2) || r2 < VM::kMinArmorRadius || r2 > VM::kMaxArmorRadius) {
-      return true;
-    }
-  }
-  return !x_.allFinite();
+  return !validVehicleState(x_, name);
 }
 
 EskfTarget EskfTarget::snapshot() const

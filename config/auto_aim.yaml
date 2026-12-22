@@ -290,7 +290,7 @@ ieskf:
 # L5 开火闸门。
 fire:
   # 装甲板、小能量机关和大能量机关共用的开火总开关。
-  shoot_enable: false
+  shoot_enable: true
   # 短暂丢跟踪时沿用已锁定目标的有效预测，不因 TempLost 单独断火。
   stop_fire_on_temp_lost: false
   # yaw/pitch 跟随误差只作诊断，超出容差不再单独断火。

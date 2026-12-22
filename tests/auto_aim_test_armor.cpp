@@ -86,7 +86,7 @@ const std::string kCommandLineKeys =
   "{predict-time p | 0.1 | 整车预测外推时长（秒），<=0 表示不画预测}"
   "{start-index s | 0 | 视频起始帧下标}"
   "{end-index e | 0 | 视频结束帧下标，0 表示到结尾}"
-  "{wait w | 30 | 每帧 waitKey 毫秒，0 表示逐帧手动推进}"
+  "{wait w | -1 | 默认 -1 全速回放，0 手动逐帧，正数为每帧等待的毫秒数}"
   "{view | sp | 叠加层：sp（只画当前 EKF 整车和瞄准板）/ full（全部调试层）}"
   "{overlay-offset | 0 | full 视图下整车叠加层上移的像素数；sp 视图恒为 0}"
   "{bullet-speed | 27.0 | 回放没有裁判系统数据；默认与 SP auto_aim_test 一致（m/s）}"
@@ -695,7 +695,7 @@ int main(int argc, char** argv)
     const int start_index = cli.get<int>("start-index");
     const int end_index = cli.get<int>("end-index");
     const int wait_ms = cli.get<int>("wait");
-    require(wait_ms >= 0, "wait 不能为负");
+    require(wait_ms >= -1, "wait 必须大于或等于 -1");
     // 回放和实机共用算法与 debug 配置。
     const auto runtime_config = runtime::loadAutoAimConfig(cli.get<std::string>("config"));
     const auto& debug = runtime_config.debug;
@@ -813,7 +813,8 @@ int main(int argc, char** argv)
 
     cv::Mat img;
     PoseSample pose;
-    const auto t0 = std::chrono::steady_clock::now();
+    // 让录像起点始终位于 MPC 的 10 ms 采样网格上，消除启动时刻引入的相位差。
+    const auto t0 = std::chrono::floor<std::chrono::seconds>(std::chrono::steady_clock::now());
     std::size_t frames = 0;
     std::size_t overlay_frames = 0;
     std::size_t observation_frames = 0;
@@ -1478,7 +1479,7 @@ int main(int argc, char** argv)
         cv::imshow("reprojection", img);
         ++overlay_frames;
       }
-      const int key = cv::waitKey(wait_ms);
+      const int key = wait_ms == -1 ? cv::pollKey() : cv::waitKey(wait_ms);
       if (key == 'q' || key == 27) {
         break;
       }

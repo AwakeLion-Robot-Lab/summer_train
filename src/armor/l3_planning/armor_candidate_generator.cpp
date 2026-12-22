@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace L4Planning {
 namespace {
@@ -103,7 +104,8 @@ constexpr double kEnteringSelectionLeadAngle = 10.0 * kPi / 180.0;
   const PredictionResult& prediction,
   const Eigen::Vector3d& barrel_translation,
   const PlannerConfig& config,
-  double& out_center_yaw,
+  double wait_phase_rad,
+  double& out_target_yaw,
   double& out_relative_yaw_rate) noexcept
 {
   const auto& vehicle = prediction.predicted_vehicle;
@@ -113,7 +115,7 @@ constexpr double kEnteringSelectionLeadAngle = 10.0 * kPi / 180.0;
   if (!center_barrel.allFinite() || horiz_sq <= 1e-8) {
     return nullptr;
   }
-  out_center_yaw = std::atan2(center_barrel.y(), center_barrel.x());
+  const double center_yaw = std::atan2(center_barrel.y(), center_barrel.x());
   const double center_bearing_rate =
     (center_barrel.x() * vehicle.velocity.y()
      - center_barrel.y() * vehicle.velocity.x())
@@ -122,6 +124,9 @@ constexpr double kEnteringSelectionLeadAngle = 10.0 * kPi / 180.0;
   const bool rotating =
     std::abs(out_relative_yaw_rate) > config.rotation_rate_dead_zone;
   const double dir = out_relative_yaw_rate > 0.0 ? 1.0 : -1.0;
+  out_target_yaw = rotating
+    ? normalizeAngle(center_yaw + dir * wait_phase_rad)
+    : center_yaw;
 
   const ArmorPose* best_in_window = nullptr;
   double best_in_window_abs = std::numeric_limits<double>::infinity();
@@ -134,7 +139,7 @@ constexpr double kEnteringSelectionLeadAngle = 10.0 * kPi / 180.0;
     if (!armor.valid) {
       continue;
     }
-    const double delta = normalizeAngle(armor.yaw_world - out_center_yaw);
+    const double delta = normalizeAngle(armor.yaw_world - out_target_yaw);
     const double abs_delta = std::abs(delta);
     const double radius = armorRadiusFor(vehicle, armor.armor_id);
     const double limit = centerWindowLimitRad(armor, radius, config);
@@ -259,7 +264,7 @@ std::optional<std::vector<ArmorCandidate>> generateArmorCandidates(
     || config.in_plate_aim.mode == InPlateAimMode::Mpc;
   // 先把目标状态推进到预计出膛时刻，再从同一发射状态分别预测各装甲板。
   const PredictionResult launch_prediction =
-    predictor.predict({target_state, fire_time, only_armor_id});
+    predictor.predictAt(target_state, fire_time, only_armor_id);
   if (!launch_prediction.valid) {
     return std::nullopt;
   }
@@ -310,7 +315,7 @@ std::optional<std::vector<ArmorCandidate>> generateArmorCandidates(
         const std::optional<int> predict_armor =
           single_plate_query ? std::optional<int>{armor_id} : std::nullopt;
         const PredictionResult prediction =
-          predictor.predict({launch_state, impact_time, predict_armor});
+          predictor.predictAt(launch_state, impact_time, predict_armor);
         if (!prediction.valid) {
           break;
         }
@@ -403,7 +408,7 @@ std::optional<std::vector<ArmorCandidate>> generateArmorCandidates(
         const std::optional<int> final_predict_armor =
           single_plate_query ? std::optional<int>{armor_id} : std::nullopt;
         const PredictionResult final_prediction =
-          predictor.predict({launch_state, final_impact_time, final_predict_armor});
+          predictor.predictAt(launch_state, final_impact_time, final_predict_armor);
         const ArmorPose* final_armor = findArmor(final_prediction, armor_id);
         if (final_prediction.valid
             && final_armor != nullptr
@@ -479,11 +484,13 @@ std::optional<std::vector<ArmorCandidate>> generateArmorCandidates(
           : 0.0;
       candidate.relative_yaw_rate =
         target_state.yaw_rate - center_bearing_rate;
-      const double enter_angle = enter_angle_degree * kPi / 180.0;
-      const double leave_angle = leave_angle_degree * kPi / 180.0;
+      const double enter_angle = context.dynamic_window && context.dynamic_window->active
+        ? context.dynamic_window->enter_angle_rad : enter_angle_degree * kPi / 180.0;
+      const double leave_angle = context.dynamic_window && context.dynamic_window->active
+        ? context.dynamic_window->leave_angle_rad : leave_angle_degree * kPi / 180.0;
 
       double window_quality = 0.0;
-      if (std::abs(candidate.relative_yaw_rate)
+      if (!context.hold_armor && std::abs(candidate.relative_yaw_rate)
           > config.rotation_rate_dead_zone) {
         const double rotation_direction =
           candidate.relative_yaw_rate > 0.0 ? 1.0 : -1.0;
@@ -513,9 +520,12 @@ std::optional<std::vector<ArmorCandidate>> generateArmorCandidates(
             : 0.0;
       } else {
         candidate.phase_angle = std::abs(candidate.delta_angle);
-        candidate.within_selection_window =
-          candidate.phase_angle <= enter_angle;
-        candidate.within_firing_window = candidate.within_selection_window;
+        // 窗口仍在从窄窗恢复时，按静止目标的几何可见范围选择实体板。
+        const double visible_angle = context.hold_armor
+          ? enter_angle_degree * kPi / 180.0 : enter_angle;
+        candidate.within_selection_window = candidate.phase_angle <= visible_angle;
+        candidate.within_firing_window =
+          candidate.within_selection_window && candidate.phase_angle <= enter_angle;
         candidate.entering_selection_window = false;
         candidate.remaining_window_time =
           candidate.within_selection_window
@@ -613,7 +623,8 @@ std::optional<CenterAimCandidate> generateCenterAimCandidate(
   const L1Sensor::RobotState& robot_state,
   const PlannerContext& context,
   TimePoint fire_time,
-  const ArmorCandidate* initial_candidate)
+  const ArmorCandidate* initial_candidate,
+  double wait_phase_rad)
 {
   const PlannerConfig& config = context.config;
   const double fly_time_tolerance =
@@ -630,7 +641,7 @@ std::optional<CenterAimCandidate> generateCenterAimCandidate(
   Predictor predictor;
   BallisticSolver ballistic_solver;
   const PredictionResult launch_prediction =
-    predictor.predict({target_state, fire_time});
+    predictor.predictAt(target_state, fire_time);
   if (!launch_prediction.valid) {
     return std::nullopt;
   }
@@ -683,13 +694,13 @@ std::optional<CenterAimCandidate> generateCenterAimCandidate(
 
   double init_center_yaw = 0.0;
   double init_relative_yaw_rate = 0.0;
-  const PredictionResult init_prediction =
-    predictor.predict({launch_state, addSeconds(fire_time, seed_fly_time)});
+  PredictionResult init_prediction =
+    predictor.predictAt(launch_state, addSeconds(fire_time, seed_fly_time));
   if (!init_prediction.valid) {
     return std::nullopt;
   }
   const ArmorPose* init_ref = selectCenterReferenceArmor(
-    init_prediction, barrel_translation, config, init_center_yaw, init_relative_yaw_rate);
+    init_prediction, barrel_translation, config, wait_phase_rad, init_center_yaw, init_relative_yaw_rate);
   if (init_ref == nullptr) {
     return std::nullopt;
   }
@@ -717,8 +728,10 @@ std::optional<CenterAimCandidate> generateCenterAimCandidate(
 
     for (int iteration = 1; iteration <= max_iterations; ++iteration) {
       const TimePoint impact_time = addSeconds(fire_time, current_fly_time);
-      const PredictionResult prediction =
-        predictor.predict({launch_state, impact_time, ref_armor_id});
+      // 初次迭代和选参考板使用相同的命中时刻。
+      auto prediction = ref_pass == 0 && iteration == 1
+        ? std::move(init_prediction)
+        : predictor.predictAt(launch_state, impact_time, ref_armor_id);
       if (!prediction.valid) {
         break;
       }
@@ -733,8 +746,17 @@ std::optional<CenterAimCandidate> generateCenterAimCandidate(
         break;
       }
       const double center_yaw = std::atan2(center_barrel.y(), center_barrel.x());
+      const double center_bearing_rate =
+        (center_barrel.x() * prediction.predicted_vehicle.velocity.y()
+         - center_barrel.y() * prediction.predicted_vehicle.velocity.x())
+        / horiz_sq;
+      const double rel_rate = prediction.predicted_vehicle.yaw_rate - center_bearing_rate;
+      const bool rot = std::abs(rel_rate) > config.rotation_rate_dead_zone;
+      const double target_yaw = rot
+        ? normalizeAngle(center_yaw + (rel_rate > 0.0 ? 1.0 : -1.0) * wait_phase_rad)
+        : center_yaw;
       const auto virtual_world = computeCenterVirtualPoint(
-        prediction, *armor, center_yaw, barrel_translation);
+        prediction, *armor, target_yaw, barrel_translation);
       if (!virtual_world) {
         break;
       }
@@ -752,13 +774,9 @@ std::optional<CenterAimCandidate> generateCenterAimCandidate(
       candidate.ballistic = ballistic;
       candidate.impact_time = impact_time;
       candidate.iteration_count = iteration;
-      pass_prediction = prediction;
-      pass_center_yaw = center_yaw;
-      const double center_bearing_rate =
-        (center_barrel.x() * prediction.predicted_vehicle.velocity.y()
-         - center_barrel.y() * prediction.predicted_vehicle.velocity.x())
-        / horiz_sq;
-      pass_relative_yaw_rate = prediction.predicted_vehicle.yaw_rate - center_bearing_rate;
+      pass_prediction = std::move(prediction);
+      pass_center_yaw = target_yaw;
+      pass_relative_yaw_rate = rel_rate;
 
       if (!ballistic.valid) {
         break;
@@ -819,8 +837,8 @@ std::optional<CenterAimCandidate> generateCenterAimCandidate(
     if (candidate.converged && !tightly_converged) {
       const TimePoint final_impact_time =
         addSeconds(fire_time, candidate.ballistic.fly_time);
-      const PredictionResult polished_prediction =
-        predictor.predict({launch_state, final_impact_time, ref_armor_id});
+      auto polished_prediction =
+        predictor.predictAt(launch_state, final_impact_time, ref_armor_id);
       const ArmorPose* polished_armor = findArmor(polished_prediction, ref_armor_id);
       if (polished_prediction.valid && polished_armor != nullptr && polished_armor->valid) {
         const Eigen::Vector3d center_barrel =
@@ -829,8 +847,18 @@ std::optional<CenterAimCandidate> generateCenterAimCandidate(
           center_barrel.x() * center_barrel.x() + center_barrel.y() * center_barrel.y();
         if (center_barrel.allFinite() && horiz_sq > 1e-8) {
           const double center_yaw = std::atan2(center_barrel.y(), center_barrel.x());
+          const double center_bearing_rate =
+            (center_barrel.x() * polished_prediction.predicted_vehicle.velocity.y()
+             - center_barrel.y() * polished_prediction.predicted_vehicle.velocity.x())
+            / horiz_sq;
+          const double rel_rate =
+            polished_prediction.predicted_vehicle.yaw_rate - center_bearing_rate;
+          const bool rot = std::abs(rel_rate) > config.rotation_rate_dead_zone;
+          const double target_yaw = rot
+            ? normalizeAngle(center_yaw + (rel_rate > 0.0 ? 1.0 : -1.0) * wait_phase_rad)
+            : center_yaw;
           const auto virtual_world = computeCenterVirtualPoint(
-            polished_prediction, *polished_armor, center_yaw, barrel_translation);
+            polished_prediction, *polished_armor, target_yaw, barrel_translation);
           if (virtual_world) {
             const BallisticSolution polished_ballistic = ballistic_solver.solve(
               make_ballistic_request(world_to_barrel(*virtual_world), candidate.ballistic.pitch));
@@ -845,14 +873,9 @@ std::optional<CenterAimCandidate> generateCenterAimCandidate(
               candidate.aim.position_world = *virtual_world;
               candidate.ballistic = polished_ballistic;
               candidate.impact_time = final_impact_time;
-              pass_prediction = polished_prediction;
-              pass_center_yaw = center_yaw;
-              const double center_bearing_rate =
-                (center_barrel.x() * polished_prediction.predicted_vehicle.velocity.y()
-                 - center_barrel.y() * polished_prediction.predicted_vehicle.velocity.x())
-                / horiz_sq;
-              pass_relative_yaw_rate =
-                polished_prediction.predicted_vehicle.yaw_rate - center_bearing_rate;
+              pass_prediction = std::move(polished_prediction);
+              pass_center_yaw = target_yaw;
+              pass_relative_yaw_rate = rel_rate;
               candidate.converged =
                 candidate.fly_time_error <= fly_time_tolerance
                 && (candidate.position_error <= config.position_tolerance
@@ -872,7 +895,7 @@ std::optional<CenterAimCandidate> generateCenterAimCandidate(
     }
 
     result.candidate = candidate;
-    final_prediction = pass_prediction;
+    final_prediction = std::move(pass_prediction);
     final_center_yaw = pass_center_yaw;
     final_relative_yaw_rate = pass_relative_yaw_rate;
     if (!candidate.converged || !candidate.ballistic.valid) {
@@ -880,23 +903,22 @@ std::optional<CenterAimCandidate> generateCenterAimCandidate(
     }
 
     // 用收敛后的最终命中时刻校验全部装甲板，若刚好跨出边界则对新接替板重算一次。
-    const PredictionResult full_prediction =
-      predictor.predict({launch_state, candidate.impact_time});
+    auto full_prediction = predictor.predictAt(launch_state, candidate.impact_time);
     if (!full_prediction.valid) {
       break;
     }
     double check_center_yaw = 0.0;
     double check_relative_yaw_rate = 0.0;
     const ArmorPose* check_ref = selectCenterReferenceArmor(
-      full_prediction, barrel_translation, config, check_center_yaw, check_relative_yaw_rate);
+      full_prediction, barrel_translation, config, wait_phase_rad, check_center_yaw, check_relative_yaw_rate);
     if (check_ref == nullptr) {
       break;
     }
     if (check_ref->armor_id == ref_armor_id || ref_pass == 1) {
-      final_prediction = full_prediction;
+      result.candidate.armor = *check_ref;
+      final_prediction = std::move(full_prediction);
       final_center_yaw = check_center_yaw;
       final_relative_yaw_rate = check_relative_yaw_rate;
-      result.candidate.armor = *check_ref;
       break;
     }
     ref_armor_id = check_ref->armor_id;

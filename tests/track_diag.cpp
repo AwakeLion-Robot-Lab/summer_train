@@ -33,6 +33,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <opencv2/calib3d.hpp>
@@ -314,6 +315,7 @@ int associateFace(
 // 一条缓存的开环预测：把 t 时刻的整车状态外推 horizon 秒后的结果。
 struct PendingPrediction {
   L3Estimation::TimePoint valid_at{};
+  L3Estimation::EskfTarget origin;
   Eigen::Vector3d center{Eigen::Vector3d::Zero()};
   double yaw{0.0};
   std::vector<Eigen::Vector4d> armors;
@@ -470,7 +472,8 @@ int main(int argc, char* argv[])
     overlay_csv << std::fixed;
 
     std::ofstream pred_csv(out_dir / "pred.csv");
-    pred_csv << "frame,t,horizon,center_err,armor_err,armor_yaw_err_deg,obs_err\n";
+    pred_csv << "frame,t,horizon,center_err,armor_err,armor_yaw_err_deg,obs_err,"
+                "elapsed,mean_abs_az_err_deg\n";
     pred_csv << std::fixed;
 
     cv::Mat img;
@@ -829,6 +832,7 @@ int main(int argc, char* argv[])
       // 开环预测：缓存 t 时刻外推 predict_time 后的整车，等真到那一刻再对账。
       if (target && predict_time > 0.0) {
         PendingPrediction entry;
+        entry.origin = target->snapshot();
         entry.valid_at = timestamp +
           std::chrono::microseconds(static_cast<long long>(predict_time * 1e6));
         auto predicted = *target;
@@ -840,7 +844,7 @@ int main(int argc, char* argv[])
         pending.push_back(std::move(entry));
       }
       while (!pending.empty() && pending.front().valid_at <= timestamp) {
-        const PendingPrediction entry = pending.front();
+        PendingPrediction entry = std::move(pending.front());
         pending.pop_front();
         if (!target) continue;
 
@@ -867,9 +871,39 @@ int main(int argc, char* argv[])
         best_armor_err = obs_err;
         if (std::isfinite(obs_err)) pred_obs_err.push_back(obs_err);
 
+        // 用实际曝光间隔预测。按本帧可见板的水平角确定编号，避免误差影响编号选择。
+        const double elapsed = std::chrono::duration<double>(timestamp - entry.origin.t()).count();
+        entry.origin.predict(timestamp);
+        const auto forecast = entry.origin.armor_xyza_list();
+        const auto current = target->armor_xyza_list();
+        double az_sum = 0.0;
+        int az_count = 0;
+        if (entry.origin.name == target->name && current.size() == forecast.size()) {
+          for (const auto& armor : observations) {
+            if (armor.name != target->name || !armor.ypd_in_world.allFinite()) continue;
+            double best = std::numeric_limits<double>::infinity();
+            int id = -1;
+            for (std::size_t i = 0; i < current.size(); ++i) {
+              const auto& p = current[i];
+              const double az = std::atan2(p.y(), p.x());
+              if (std::cos(p.w() - az) <= 0.0) continue;
+              const double err = std::abs(L6Telemetry::limit_rad(az - armor.ypd_in_world.x()));
+              if (err < best) {
+                best = err;
+                id = static_cast<int>(i);
+              }
+            }
+            if (id < 0) continue;
+            const auto& p = forecast[id];
+            az_sum += std::abs(L6Telemetry::limit_rad(
+              std::atan2(p.y(), p.x()) - armor.ypd_in_world.x())) * kRadToDeg;
+            ++az_count;
+          }
+        }
         pred_csv << frame_index << ',' << pose.seconds << ',' << predict_time << ','
                  << center_err << ',' << best_armor_err << ',' << best_yaw_err << ','
-                 << obs_err << '\n';
+                 << obs_err << ',' << elapsed << ','
+                 << (az_count ? az_sum / az_count : std::numeric_limits<double>::quiet_NaN()) << '\n';
       }
     }
 

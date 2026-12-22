@@ -4,8 +4,8 @@
 # vid_pid: "f622:d13a" //需要更改
 
 camera_name: "hikrobot"
-exposure_ms: 1
-gain: 16.0
+exposure_ms: 6.0
+gain: 10.0
 # 白平衡模式：once（默认，上电标一次避免场内色温漂移）/ continuous / off。
 balance_white_mode: "once"
 # 读出与 USB 传输额外时间戳回退（ms，默认 0；实机可根据 pose_after_history 与手眼时间标定调整）。

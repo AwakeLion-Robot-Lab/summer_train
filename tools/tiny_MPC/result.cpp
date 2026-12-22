@@ -148,7 +148,8 @@ AimPlan applyTinyMpc(
   const L1Sensor::RobotState& robot_state,
   const Eigen::Isometry3d& T_barrel_world,
   const PlannerConfig& config,
-  const PlannerContext* source_context)
+  const PlannerContext* source_context,
+  TinyMpcYawHistory* history)
 {
   AimPlan result = direct_plan;
   result.using_MPC = false;
@@ -158,7 +159,7 @@ AimPlan applyTinyMpc(
   }
 
   TinyMpcReference reference = buildTinyMpcReference(
-    direct_plan, target, robot_state, T_barrel_world, config, source_context);
+    direct_plan, target, robot_state, T_barrel_world, config, source_context, history);
   if (!reference.valid
       || reference.horizon < 2
       || reference.horizon > kTinyMpcHorizon
@@ -231,6 +232,10 @@ AimPlan applyTinyMpc(
     result.armor_center_barrel = armor->position_world + T_barrel_world.translation();
     result.armor_rotation_world = armor->rotation_world;
     result.mpc_aim_feasible = resolveCommandHit(result, target, robot_state, T_barrel_world, config);
+    // 停转后允许提前跟随可见板，窗口恢复前仍须保留本帧的禁火判定。
+    if (source_context && source_context->hold_armor && !direct_plan.within_firing_window) {
+      result.within_firing_window = false;
+    }
     result.fire_permitted = result.tracked_ready && result.within_firing_window && result.mpc_aim_feasible;
   }
   return result;

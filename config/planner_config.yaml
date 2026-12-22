@@ -53,6 +53,30 @@ ballistic:
   # 默认 [0, 0, 0] 保持现状；实测机械尺寸后填入可消除近/远距视差与枪管内飞行时间误差。
   muzzle_offset_barrel_m: [0.0, 0.0, 0.0]
 
+# 17mm 动态换板窗口。
+dynamic_window:
+  # 17mm 动态换板窗口开关；开启后根据距离、转速、半径与高度差连续收缩追踪窗口，
+  # 空隙期提前停在迎击虚拟点等新板，极高速/极近距时平滑退化锁心。
+  enable: false
+  # analytic（解析基线）或 mlp（纯 Eigen 轻量神经网络推理，缺失时自动回退 analytic）。
+  mode: mlp
+  model_path: "model/planning/dynamic_window_mlp_600.yaml"
+  min_window_deg: 0.0
+  max_enter_angle_deg: 70.0
+  max_leave_angle_deg: 45.0
+  center_lock_collapse_deg: 6.0
+  max_rate_deg_per_s: 90.0
+  smooth_tau_s: 0.08
+  # 依据 yaw 二阶模型的 2*zeta/wn 估计响应时间，用于低速解析窗口与 MLP 的连续过渡。
+  gimbal_response_s: 0.35
+  analytic_vel_budget_rad_s: 1.2
+  analytic_acc_budget_rad_s2: 12.0
+  analytic_enter_bias: 0.62
+  override_enable: false
+  override_enter_deg: 55.0
+  override_leave_deg: 35.0
+  override_wait_deg: -25.0
+
 selection:
   # 切换或首次锁定装甲板后，允许进入稳定计数的最大分轴瞄准误差。
   # 两轴必须各自满足门限；越大越快确认锁定，但枪口可能尚未完全对准。

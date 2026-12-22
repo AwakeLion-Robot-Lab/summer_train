@@ -17,6 +17,13 @@ inline constexpr std::size_t kTinyMpcControlIndex = 50;
 inline constexpr std::size_t kTinyMpcFutureHorizon = 50;
 inline constexpr double kTinyMpcStepSeconds = 0.01;
 
+struct TinyMpcYawHistory {
+  TimePoint observation_time{};
+  TimePoint grid_time{};
+  std::array<double, kTinyMpcHorizon> yaw{};
+  bool valid{false};
+};
+
 struct TinyMpcAxisReference {
   std::array<double, kTinyMpcHorizon> angle{};
   std::array<double, kTinyMpcHorizon> angular_velocity{};
@@ -37,6 +44,7 @@ struct TinyMpcReference {
   TinyMpcAxisReference yaw;
   TinyMpcAxisReference pitch;
   std::array<TinyMpcPlateRegion, kTinyMpcHorizon> regions{};
+  std::array<bool, kTinyMpcHorizon> waiting{};
   bool optimize_in_plate{false};
   // yaw 以中心瞄准角为原点求解，输出时再加回并归一化。
   double yaw_origin{0.0};
@@ -131,7 +139,8 @@ struct PlannerContext;
   const L1Sensor::RobotState& robot_state,
   const Eigen::Isometry3d& T_barrel_world,
   const PlannerConfig& config,
-  const PlannerContext* source_context = nullptr);
+  const PlannerContext* source_context = nullptr,
+  TinyMpcYawHistory* history = nullptr);
 
 // 求解单轴有限时域二次规划。返回轨迹始终同时满足离散动力学和
 // 加速度边界；valid 还要求 ADMM 达到配置残差阈值。
@@ -158,6 +167,7 @@ struct PlannerContext;
   const L1Sensor::RobotState& robot_state,
   const Eigen::Isometry3d& T_barrel_world,
   const PlannerConfig& config,
-  const PlannerContext* source_context = nullptr);
+  const PlannerContext* source_context = nullptr,
+  TinyMpcYawHistory* history = nullptr);
 
 }  // namespace L4Planning

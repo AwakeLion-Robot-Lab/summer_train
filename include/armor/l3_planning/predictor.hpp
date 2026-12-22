@@ -53,6 +53,9 @@ public:
   L3Estimation::TargetState predict(const L3Estimation::TargetState& target, double dt) const;
   // 预测到绝对时刻，并生成三板/四板的位置、速度和完整板面姿态。
   [[nodiscard]] PredictionResult predict(const PredictionRequest& request) const;
+  [[nodiscard]] PredictionResult predictAt(
+    const L3Estimation::TargetState& target, TimePoint target_time,
+    std::optional<int> only_armor_id = std::nullopt) const;
 };
 
 }  // namespace L4Planning

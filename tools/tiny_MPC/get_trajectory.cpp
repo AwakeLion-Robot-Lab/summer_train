@@ -125,12 +125,16 @@ void differentiateAxis(
 {
   constexpr int kOutpostRobotId = 6;
   const PlannerConfig& config = context.config;
-  const double enter = (target.robot_id == kOutpostRobotId
-    ? config.outpost_enter_angle
-    : config.normal_enter_angle) * kPi / 180.0;
-  const double leave = (target.robot_id == kOutpostRobotId
-    ? config.outpost_leave_angle
-    : config.normal_leave_angle) * kPi / 180.0;
+  const double enter = (context.dynamic_window && context.dynamic_window->active)
+    ? context.dynamic_window->enter_angle_rad
+    : (target.robot_id == kOutpostRobotId
+        ? config.outpost_enter_angle
+        : config.normal_enter_angle) * kPi / 180.0;
+  const double leave = (context.dynamic_window && context.dynamic_window->active)
+    ? context.dynamic_window->leave_angle_rad
+    : (target.robot_id == kOutpostRobotId
+        ? config.outpost_leave_angle
+        : config.normal_leave_angle) * kPi / 180.0;
   if (target.armor_count < 2) {
     return leave;
   }
@@ -185,7 +189,8 @@ TinyMpcReference buildTinyMpcReference(
   const L1Sensor::RobotState& robot_state,
   const Eigen::Isometry3d& T_barrel_world,
   const PlannerConfig& config,
-  const PlannerContext* source_context)
+  const PlannerContext* source_context,
+  TinyMpcYawHistory* history)
 {
   TinyMpcReference reference;
   if (!direct_plan.valid || direct_plan.armor_id < 0
@@ -275,6 +280,12 @@ TinyMpcReference buildTinyMpcReference(
     int blend_armor_id{-1};
     double blend_weight{0.0};
   };
+  const bool narrow_dynamic_window =
+    !context.hold_armor && context.dynamic_window.has_value()
+    && context.dynamic_window->active
+    && !context.dynamic_window->center_lock
+    && (context.dynamic_window->enter_angle_rad + context.dynamic_window->leave_angle_rad
+        < armor_spacing - 1e-3);
   const auto selectPeriodicArmorAt = [&](TimePoint sample_fire_time)
       -> std::optional<PeriodicSlotSelection> {
     if (target.armor_count != 3 && target.armor_count != 4) {
@@ -334,6 +345,15 @@ TinyMpcReference buildTinyMpcReference(
       }
       if (!std::isfinite(armor_yaw)) continue;
       const double phase = normalizeAngle(rot_dir * normalizeAngle(armor_yaw - center_yaw));
+      if (narrow_dynamic_window) {
+        if (phase >= -context.dynamic_window->enter_angle_rad
+            && phase <= context.dynamic_window->leave_angle_rad
+            && std::abs(phase) < best_dist) {
+          best_id = armor_id;
+          best_dist = std::abs(phase);
+        }
+        continue;
+      }
       phases[static_cast<std::size_t>(armor_id)] = phase;
       valid_phase[static_cast<std::size_t>(armor_id)] = true;
       const double offset = normalizeAngle(phase - periodic_mid);
@@ -423,15 +443,29 @@ TinyMpcReference buildTinyMpcReference(
       sample_robot.rpy.pitch = robot_state.rpy.pitch
         - direct_plan.aim_query_state.gun_pitch_rate * offset;
     }
-    if (direct_plan.center_aim_active) {
+    const bool use_periodic_slot = narrow_dynamic_window
+      || !reference.optimize_in_plate || switch_step_sign != 0;
+    std::optional<PeriodicSlotSelection> periodic_slot;
+    if (!context.hold_armor && !direct_plan.center_aim_active && use_periodic_slot) {
+      periodic_slot = selectPeriodicArmorAt(sample_fire_time);
+    }
+    const bool waiting = narrow_dynamic_window && !direct_plan.center_aim_active && !periodic_slot;
+    if (direct_plan.center_aim_active || waiting) {
       const auto center_result = generateCenterAimCandidate(
         sample_target, sample_robot, context, sample_fire_time,
         previous_candidate && index != reference.control_index
-          ? &*previous_candidate : nullptr);
+          ? &*previous_candidate : nullptr,
+        waiting ? context.dynamic_window->wait_phase_rad : 0.0);
       if (!center_result || !center_result->candidate.valid) {
         return false;
       }
       const ArmorCandidate& selected = center_result->candidate;
+      reference.waiting[index] = waiting;
+      if (reference.optimize_in_plate) {
+        // 等待点没有可移动的板内区域，后续重新线性化时保持该角度。
+        reference.regions[index].center = {
+          normalizeAngle(selected.ballistic.yaw - reference.yaw_origin), selected.ballistic.pitch};
+      }
       previous_candidate = selected;
       reference_armor_id = selected.armor.armor_id;
       reference.armor_id[index] = selected.armor.armor_id;
@@ -442,11 +476,6 @@ TinyMpcReference buildTinyMpcReference(
       return true;
     }
 
-    const bool use_periodic_slot = !reference.optimize_in_plate || switch_step_sign != 0;
-    std::optional<PeriodicSlotSelection> periodic_slot;
-    if (use_periodic_slot) {
-      periodic_slot = selectPeriodicArmorAt(sample_fire_time);
-    }
     const int query_armor_id = periodic_slot ? periodic_slot->armor_id : reference_armor_id;
     auto candidates = generateArmorCandidates(
       sample_target, sample_robot, context, sample_fire_time,
@@ -457,7 +486,7 @@ TinyMpcReference buildTinyMpcReference(
     ArmorCandidate selected = candidates->front();
     if (periodic_slot.has_value()) {
       reference_armor_id = selected.armor.armor_id;
-    } else if (switch_step_sign != 0) {
+    } else if (!context.hold_armor && switch_step_sign != 0) {
       const bool rotating = selected.aim.direction != 0;
       const bool leaving_window = !selected.within_selection_window
         && (!rotating || (switch_step_sign > 0 ? selected.phase_angle > 0.0 : selected.phase_angle < 0.0));
@@ -559,6 +588,36 @@ TinyMpcReference buildTinyMpcReference(
     }
   }
 
+  if (narrow_dynamic_window && !reference.optimize_in_plate) {
+    // 在交界两侧各混合一步，按最短圆弧插值。单步窗口可同时接收两侧贡献。
+    const auto yaw = raw_yaw;
+    const auto pitch = reference.pitch.angle;
+    for (std::size_t i = 1; i < reference.horizon; ++i) {
+      if (reference.waiting[i] == reference.waiting[i - 1]) continue;
+      const double dy = normalizeAngle(yaw[i] - yaw[i - 1]) / 3.0;
+      const double dp = (pitch[i] - pitch[i - 1]) / 3.0;
+      raw_yaw[i - 1] += dy;
+      raw_yaw[i] -= dy;
+      reference.pitch.angle[i - 1] += dp;
+      reference.pitch.angle[i] -= dp;
+    }
+  }
+  // 只混合同一绝对时刻的两次预测，保留正常旋转轨迹，抑制相位估计变化带来的往返跳动。
+  if (history) {
+    const double dt = std::chrono::duration<double>(target.timestamp - history->observation_time).count();
+    const auto shift = std::chrono::duration_cast<std::chrono::milliseconds>(
+      grid_base_fire_time - history->grid_time).count() / 10;
+    if (history->valid && dt > 0.0 && dt <= 0.05 && std::abs(shift) <= 5) {
+      constexpr double tau = 2 * kTinyMpcStepSeconds;
+      const double old_weight = std::exp(-dt / tau);
+      for (std::size_t k = 0; k < reference.horizon; ++k) {
+        const auto old = static_cast<std::ptrdiff_t>(k) + shift;
+        if (old < 0 || old >= static_cast<std::ptrdiff_t>(reference.horizon)) continue;
+        raw_yaw[k] += old_weight * normalizeAngle(history->yaw[old] - raw_yaw[k]);
+      }
+    }
+    *history = {target.timestamp, grid_base_fire_time, raw_yaw, true};
+  }
   reference.yaw_origin = direct_plan.yaw;
   for (std::size_t index = 0; index < reference.horizon; ++index) {
     reference.yaw.angle[index] = normalizeAngle(
@@ -607,6 +666,7 @@ bool refineTinyMpcPlateReference(
   const TimePoint base_fire_time = direct_plan.armor_geometry_valid
     ? direct_plan.fire_time : addSeconds(direct_plan.impact_time, -direct_plan.fly_time);
   for (std::size_t k = 0; k < reference.horizon; ++k) {
+    if (reference.waiting[k]) continue;
     const TimePoint fire_time = addSeconds(base_fire_time,
       (static_cast<double>(k) - static_cast<double>(reference.control_index))
         * kTinyMpcStepSeconds);

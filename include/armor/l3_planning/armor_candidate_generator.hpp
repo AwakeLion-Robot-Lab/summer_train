@@ -47,6 +47,7 @@ generateCenterAimCandidate(
   const L1Sensor::RobotState& robot_state,
   const PlannerContext& context,
   TimePoint fire_time,
-  const ArmorCandidate* initial_candidate = nullptr);
+  const ArmorCandidate* initial_candidate = nullptr,
+  double wait_phase_rad = 0.0);
 
 }  // namespace L4Planning
