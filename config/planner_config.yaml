@@ -94,7 +94,7 @@ selection:
   rotation_rate_dead_zone_rad_s: 0.05
 
   # 枪口到达切换死区后，还需连续稳定多少帧才正式进入 Tracking。
-  lock_stable_frames: 2
+  lock_stable_frames: 3
 
   # 目标或当前装甲板临时丢失时允许保持状态的帧数，必须不小于 0。
   # 宽限期内不会开火；超过该值后重新选板或解锁。
@@ -116,11 +116,11 @@ selection:
 
   # 选板、保持与开火共用固定角度窗口，不随转速缩放。
   # 普通车辆装甲板沿旋转方向进入射击窗口前侧的角度，单位 deg。
-  normal_enter_angle_deg: 70.0
+  normal_enter_angle_deg: 55.0
 
   # 普通车辆装甲板离开射击窗口后侧的角度，单位 deg。
   # 必须不大于 normal_enter_angle_deg。
-  normal_leave_angle_deg: 40.0
+  normal_leave_angle_deg: 35.0
 
   # 前哨站装甲板射击窗口的进入角，单位 deg。
   outpost_enter_angle_deg: 70.0

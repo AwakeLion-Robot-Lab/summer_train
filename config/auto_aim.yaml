@@ -292,15 +292,15 @@ fire:
   # 装甲板、小能量机关和大能量机关共用的开火总开关。
   shoot_enable: true
   # 短暂丢跟踪时沿用已锁定目标的有效预测，不因 TempLost 单独断火。
-  stop_fire_on_temp_lost: false
+  stop_fire_on_temp_lost: true
   # yaw/pitch 跟随误差只作诊断，超出容差不再单独断火。
-  stop_fire_on_aim_error: false
+  stop_fire_on_aim_error: true
   # 用该比例缩放板面尺寸，换算关于当前瞄点的角度容差。
   hit_margin_ratio: 0.6
   # 关于当前瞄准指令的 yaw / pitch 角度容差下限，偏心瞄准不扣减容差。
   # stop_fire_on_aim_error 为 false 时，误差和容差只作诊断。
-  min_yaw_tolerance_deg: 2
-  min_pitch_tolerance_deg: 1.8
+  min_yaw_tolerance_deg: 1
+  min_pitch_tolerance_deg: 1.2
 
 # 装甲板流水线与相邻命令跳变；选板和开火条件仍由当前 L4/L5 实现负责。
 runtime:
