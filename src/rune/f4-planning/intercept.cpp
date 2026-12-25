@@ -34,7 +34,7 @@ std::optional<Intercept> intercept(
     }
     const auto ballistic=solveBallistic(future,control.bullet_speed_m_s,
       config.gravity_m_s2,config.enable_air_resistance,config.linear_drag_coefficient,
-      config.quadratic_drag_coefficient,config.muzzle_offset_barrel,pitch_hint);
+      config.quadratic_drag_coefficient,pitch_hint);
     if (!ballistic) return {};
     pitch_hint = ballistic->pitch;
     if (std::abs(ballistic->flight_time-flight)<config.flight_time_tolerance_s)

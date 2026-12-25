@@ -66,7 +66,6 @@ bool setPlateRegion(TinyMpcReference& reference, std::size_t index,
   request.enable_air_resistance = config.enable_air_resistance;
   request.linear_drag_coefficient = config.linear_drag_coefficient;
   request.quadratic_drag_coefficient = config.quadratic_drag_coefficient;
-  request.muzzle_offset_barrel = config.muzzle_offset_barrel;
   request.target_position_barrel = candidate.aim.position_world + transform.translation();
   const auto derivative = BallisticSolver{}.positionJacobian(request, candidate.ballistic);
   if (derivative.valid) {
@@ -268,7 +267,6 @@ TinyMpcReference buildTinyMpcReference(
       center_req.enable_air_resistance = config.enable_air_resistance;
       center_req.linear_drag_coefficient = config.linear_drag_coefficient;
       center_req.quadratic_drag_coefficient = config.quadratic_drag_coefficient;
-      center_req.muzzle_offset_barrel = config.muzzle_offset_barrel;
       const auto center_sol = BallisticSolver{}.solve(center_req);
       if (center_sol.valid && std::isfinite(center_sol.fly_time) && center_sol.fly_time > 0.0) {
         common_center_fly_time = center_sol.fly_time;

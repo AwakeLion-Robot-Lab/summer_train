@@ -13,7 +13,6 @@ Rune::PlanningConfig planningConfig(const RuneRuntimeConfig& config,
   result.enable_air_resistance = tuning.planner.enable_air_resistance;
   result.linear_drag_coefficient = tuning.planner.linear_drag_coefficient;
   result.quadratic_drag_coefficient = tuning.planner.quadratic_drag_coefficient;
-  result.muzzle_offset_barrel = tuning.planner.muzzle_offset_barrel;
   result.max_iterations = tuning.planner.max_iterations;
   result.flight_time_tolerance_s =
       std::chrono::duration<double>(tuning.planner.fly_time_tolerance).count();

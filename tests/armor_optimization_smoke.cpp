@@ -661,7 +661,7 @@ void testBallisticSolverQuadraticDragMuzzleAndJacobian() {
     expect(!solver.solve(unreachable).valid, "unreachable target should return invalid");
   }
 
-  // 3D muzzle offset round-trip consistency (solve <-> evaluateTrajectory) + analytical Jacobian.
+  // Round-trip consistency (solve <-> evaluateTrajectory) + analytical Jacobian.
   {
     L4Planning::BallisticRequest req;
     req.target_position_barrel = Eigen::Vector3d(3.5, 0.8, 0.6);
@@ -669,25 +669,23 @@ void testBallisticSolverQuadraticDragMuzzleAndJacobian() {
     req.gravity = g;
     req.enable_air_resistance = true;
     req.linear_drag_coefficient = 0.5;
-    req.muzzle_offset_barrel = Eigen::Vector3d(0.20, 0.05, -0.04);
 
     const auto sol = solver.solve(req);
-    expect(sol.valid, "3D muzzle-offset solve failed");
+    expect(sol.valid, "ballistic solve failed");
 
     L4Planning::BallisticModel model;
     model.bullet_speed = req.bullet_speed;
     model.gravity = req.gravity;
     model.enable_air_resistance = req.enable_air_resistance;
     model.linear_drag_coefficient = req.linear_drag_coefficient;
-    model.muzzle_offset_barrel = req.muzzle_offset_barrel;
     const auto hit = solver.evaluateTrajectory(
       model, sol.yaw, sol.pitch, sol.fly_time, sol.effective_drag_coefficient);
     expect(hit.valid && (hit.position_barrel - req.target_position_barrel).norm() < 1e-7,
-           "evaluateTrajectory round-trip mismatch with 3D muzzle offset");
+           "evaluateTrajectory round-trip mismatch");
 
     // Verify analytical positionJacobian vs central finite differences across x, y, z.
     const auto jac = solver.positionJacobian(req, sol);
-    expect(jac.valid, "positionJacobian invalid with 3D muzzle offset");
+    expect(jac.valid, "positionJacobian invalid");
     constexpr double eps = 1e-5;
     for (int axis = 0; axis < 3; ++axis) {
       Eigen::Vector3d dp = Eigen::Vector3d::Zero();
@@ -700,9 +698,9 @@ void testBallisticSolverQuadraticDragMuzzleAndJacobian() {
       const double dyaw = std::remainder(s_plus.yaw - s_minus.yaw, 2.0 * std::numbers::pi) / (2.0 * eps);
       const double dpitch = (s_plus.pitch - s_minus.pitch) / (2.0 * eps);
       expect(std::abs(jac.angles_position(0, axis) - dyaw) < 1e-6,
-             "analytical dyaw/dp mismatch with 3D muzzle offset");
+             "analytical dyaw/dp mismatch");
       expect(std::abs(jac.angles_position(1, axis) - dpitch) < 1e-6,
-             "analytical dpitch/dp mismatch with 3D muzzle offset");
+             "analytical dpitch/dp mismatch");
     }
   }
 }

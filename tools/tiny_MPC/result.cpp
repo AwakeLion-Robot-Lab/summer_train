@@ -64,7 +64,6 @@ bool resolveCommandHit(AimPlan& plan, const L3Estimation::TargetState& target,
   model.enable_air_resistance = config.enable_air_resistance;
   model.linear_drag_coefficient = config.linear_drag_coefficient;
   model.quadratic_drag_coefficient = config.quadratic_drag_coefficient;
-  model.muzzle_offset_barrel = config.muzzle_offset_barrel;
   const double effective_k = config.enable_air_resistance
     ? (plan.drag_coefficient > 1e-12 ? plan.drag_coefficient : -1.0)
     : 0.0;

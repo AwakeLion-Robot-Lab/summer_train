@@ -66,7 +66,6 @@ bool actualHit(const FireInput& input, const FireConfig& config, FireDecision& d
   model.enable_air_resistance = plan.drag_coefficient > 1e-12;
   model.linear_drag_coefficient = plan.drag_coefficient;
   model.quadratic_drag_coefficient = plan.quadratic_drag_coefficient;
-  model.muzzle_offset_barrel = plan.muzzle_offset_barrel;
   const double effective_k = plan.drag_coefficient > 1e-12 ? plan.drag_coefficient : 0.0;
   const L4Planning::BallisticSolver solver;
   const auto evaluate = [&](double time, Eigen::Vector3d& relative,

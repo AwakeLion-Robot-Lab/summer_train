@@ -424,7 +424,6 @@ BallisticSolution BallisticSolver::solve(const BallisticRequest& request) const
 {
   BallisticSolution solution;
   if (!request.target_position_barrel.allFinite()
-      || !request.muzzle_offset_barrel.allFinite()
       || !std::isfinite(request.bullet_speed) || request.bullet_speed <= 0.0
       || !std::isfinite(request.gravity) || request.gravity <= 0.0) {
     return solution;
@@ -445,73 +444,23 @@ BallisticSolution BallisticSolver::solve(const BallisticRequest& request) const
   const double y = request.target_position_barrel.y();
   const double z = request.target_position_barrel.z();
   const double r_xy = std::hypot(x, y);
-  const double lx = request.muzzle_offset_barrel.x();
-  const double dy = request.muzzle_offset_barrel.y();
-  const double dz = request.muzzle_offset_barrel.z();
+  const double yaw = std::atan2(y, x);
 
-  double yaw = 0.0;
-  double r_plane = r_xy;
-  if (std::abs(dy) > 1e-12) {
-    if (r_xy <= std::abs(dy) + 1e-6) {
-      return solution;
-    }
-    yaw = normalizeAngle(std::atan2(y, x) - std::asin(dy / r_xy));
-    r_plane = std::sqrt(std::max(0.0, r_xy * r_xy - dy * dy));
-  } else {
-    yaw = std::atan2(y, x);
+  const double slant = std::hypot(r_xy, z);
+  const double effective_k = effectiveDragCoefficient(
+    request.enable_air_resistance,
+    request.linear_drag_coefficient,
+    request.quadratic_drag_coefficient,
+    request.bullet_speed,
+    slant);
+  if (!std::isfinite(effective_k)) {
+    return solution;
   }
 
-  const auto solvePlane = [&](double r_eff, double z_eff,
-                              const std::optional<double>& hint,
-                              double& out_k) -> Trajectory {
-    const double slant = std::hypot(r_eff, z_eff);
-    out_k = effectiveDragCoefficient(
-      request.enable_air_resistance,
-      request.linear_drag_coefficient,
-      request.quadratic_drag_coefficient,
-      request.bullet_speed,
-      slant);
-    if (!std::isfinite(out_k)) {
-      return {};
-    }
-    return request.enable_air_resistance
-      ? solveLinearDragTrajectory(
-          r_eff, z_eff, request.bullet_speed, request.gravity, out_k, hint)
-      : solveVacuumTrajectory(r_eff, z_eff, request.bullet_speed, request.gravity);
-  };
-
-  Trajectory trajectory;
-  double effective_k = 0.0;
-  if (std::abs(lx) <= 1e-12 && std::abs(dz) <= 1e-12) {
-    trajectory = solvePlane(r_plane, z, request.initial_pitch, effective_k);
-  } else {
-    double pitch_est = (request.initial_pitch && std::isfinite(*request.initial_pitch))
-      ? *request.initial_pitch
-      : std::atan2(z, r_plane);
-    bool converged = false;
-    for (int iter = 0; iter < 20; ++iter) {
-      const double cp = std::cos(pitch_est);
-      const double sp = std::sin(pitch_est);
-      const double r_eff = r_plane - lx * cp + dz * sp;
-      const double z_eff = z - lx * sp - dz * cp;
-      if (!std::isfinite(r_eff) || !std::isfinite(z_eff) || r_eff <= 1e-6) {
-        return solution;
-      }
-      trajectory = solvePlane(r_eff, z_eff, std::optional<double>{pitch_est}, effective_k);
-      if (!trajectory.valid) {
-        return solution;
-      }
-      const double delta = std::abs(trajectory.pitch - pitch_est);
-      pitch_est = trajectory.pitch;
-      if (delta <= 1e-11) {
-        converged = true;
-        break;
-      }
-    }
-    if (!converged) {
-      return solution;
-    }
-  }
+  const Trajectory trajectory = request.enable_air_resistance
+    ? solveLinearDragTrajectory(
+        r_xy, z, request.bullet_speed, request.gravity, effective_k, request.initial_pitch)
+    : solveVacuumTrajectory(r_xy, z, request.bullet_speed, request.gravity);
 
   solution.used_fallback = trajectory.used_fallback;
   if (!trajectory.valid) {
@@ -538,8 +487,7 @@ BallisticState BallisticSolver::evaluateTrajectory(
   if (!std::isfinite(yaw) || !std::isfinite(pitch)
       || !std::isfinite(fly_time) || fly_time < 0.0
       || !std::isfinite(model.bullet_speed) || model.bullet_speed <= 0.0
-      || !std::isfinite(model.gravity) || model.gravity <= 0.0
-      || !model.muzzle_offset_barrel.allFinite()) {
+      || !std::isfinite(model.gravity) || model.gravity <= 0.0) {
     return state;
   }
 
@@ -578,15 +526,9 @@ BallisticState BallisticSolver::evaluateTrajectory(
   const double cy = std::cos(yaw), sy = std::sin(yaw);
   const double cp = std::cos(pitch), sp = std::sin(pitch);
   const Eigen::Vector3d ex{cp * cy, cp * sy, sp};
-  const Eigen::Vector3d ey{-sy, cy, 0.0};
-  const Eigen::Vector3d ez{-sp * cy, -sp * sy, cp};
-  const Eigen::Vector3d muzzle =
-    model.muzzle_offset_barrel.x() * ex
-    + model.muzzle_offset_barrel.y() * ey
-    + model.muzzle_offset_barrel.z() * ez;
 
   state.position_barrel =
-    muzzle + (model.bullet_speed * travel) * ex - Eigen::Vector3d{0.0, 0.0, drop};
+    (model.bullet_speed * travel) * ex - Eigen::Vector3d{0.0, 0.0, drop};
   state.velocity_barrel =
     (model.bullet_speed * decay) * ex - Eigen::Vector3d{0.0, 0.0, model.gravity * travel};
   state.valid = state.position_barrel.allFinite() && state.velocity_barrel.allFinite();
@@ -600,21 +542,12 @@ BallisticJacobian BallisticSolver::positionJacobian(
   const auto& point = request.target_position_barrel;
   const double range = std::hypot(point.x(), point.y());
   const double speed = request.bullet_speed;
-  if (!point.allFinite() || !request.muzzle_offset_barrel.allFinite()
+  if (!point.allFinite()
       || !solution.valid || !std::isfinite(solution.pitch)
       || !std::isfinite(solution.fly_time) || solution.fly_time <= 0.0
       || !std::isfinite(range) || range <= 1e-9 || !std::isfinite(speed) || speed <= 0.0
       || !std::isfinite(request.gravity) || request.gravity <= 0.0
       || request.enable_air_resistance != solution.used_air_resistance) return result;
-
-  const double lx = request.muzzle_offset_barrel.x();
-  const double dy = request.muzzle_offset_barrel.y();
-  const double dz = request.muzzle_offset_barrel.z();
-  double r_plane = range;
-  if (std::abs(dy) > 1e-12) {
-    if (range <= std::abs(dy) + 1e-6) return result;
-    r_plane = std::sqrt(std::max(0.0, range * range - dy * dy));
-  }
 
   double attenuation = solution.fly_time, decay = 1.0;
   if (request.enable_air_resistance) {
@@ -623,7 +556,7 @@ BallisticJacobian BallisticSolver::positionJacobian(
       ? solution.effective_drag_coefficient
       : effectiveDragCoefficient(
           true, request.linear_drag_coefficient, request.quadratic_drag_coefficient,
-          speed, std::hypot(r_plane, point.z()));
+          speed, std::hypot(range, point.z()));
     if (!std::isfinite(k) || k <= 0.0) return result;
     const double x = k * solution.fly_time;
     decay = std::exp(-x);
@@ -633,10 +566,9 @@ BallisticJacobian BallisticSolver::positionJacobian(
   }
 
   const double sine = std::sin(solution.pitch), cosine = std::cos(solution.pitch);
-  // [r_plane, z] 对 [theta, t] 的雅可比逆矩阵首行，包含枪口偏置 (lx, dz) 导数项。
-  const double r_theta = -speed * sine * attenuation - lx * sine - dz * cosine;
+  const double r_theta = -speed * sine * attenuation;
   const double r_time = speed * cosine * decay;
-  const double z_theta = speed * cosine * attenuation + lx * cosine - dz * sine;
+  const double z_theta = speed * cosine * attenuation;
   const double z_time = speed * sine * decay - request.gravity * attenuation;
   const double determinant = r_theta * z_time - r_time * z_theta;
   const double scale = std::abs(r_theta * z_time) + std::abs(r_time * z_theta);
@@ -644,11 +576,8 @@ BallisticJacobian BallisticSolver::positionJacobian(
       || std::abs(determinant) <= 1e-8 * std::max(1e-12, scale)) return result;
   const double pitch_range = z_time / determinant, pitch_height = -r_time / determinant;
   const double inv_r2 = 1.0 / (range * range);
-  const double dy_term = std::abs(dy) > 1e-12 ? dy / (range * range * r_plane) : 0.0;
-  const double yaw_x = -point.y() * inv_r2 + dy_term * point.x();
-  const double yaw_y = point.x() * inv_r2 + dy_term * point.y();
-  result.angles_position << yaw_x, yaw_y, 0.0,
-    pitch_range * point.x() / r_plane, pitch_range * point.y() / r_plane, pitch_height;
+  result.angles_position << -point.y() * inv_r2, point.x() * inv_r2, 0.0,
+    pitch_range * point.x() / range, pitch_range * point.y() / range, pitch_height;
   result.valid = result.angles_position.allFinite();
   return result;
 }

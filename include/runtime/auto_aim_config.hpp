@@ -56,7 +56,6 @@ struct HeavyArmorConfig {
   double max_bullet_speed_mps{20.0};
   double speed_outlier_jump_mps{2.0};
   int speed_filter_window{3};
-  std::optional<Eigen::Vector3d> muzzle_offset_barrel_m;
 
   double high_speed_fire_delay_s{0.080};
   double low_speed_fire_delay_s{0.080};

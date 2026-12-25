@@ -16,8 +16,6 @@ struct BallisticModel {
   // 速度无关的二次气动阻力常数 c_q = 0.5*rho*Cd*A/m，单位 m^-1（17mm≈0.0204，42mm≈0.0097）。
   // > 0 且启用空气阻力时，按出膛速度与斜距自动换算速度自适应等效阻尼 k_eff。
   double quadratic_drag_coefficient{0.0};
-  // 枪口出膛点相对云台旋转中心的偏置 [L_x 前伸, d_y 左偏, d_z 上偏]，单位 m。
-  Eigen::Vector3d muzzle_offset_barrel{Eigen::Vector3d::Zero()};
 };
 
 // 前向弹道在指定飞行时刻的状态。
@@ -39,8 +37,6 @@ struct BallisticRequest {
   double linear_drag_coefficient{0.0};
   // 二次阻力常数 c_q，单位 m^-1；> 0 时优先按速度自适应等效阻尼求解。
   double quadratic_drag_coefficient{0.0};
-  // 枪口相对云台旋转中心偏置 [L_x, d_y, d_z]，单位 m；全零时退化为无视差模型。
-  Eigen::Vector3d muzzle_offset_barrel{Eigen::Vector3d::Zero()};
   // 仅用作低弹道迭代初值；非有限/越界初值被忽略，不改变求根区间和精度要求。
   std::optional<double> initial_pitch;
 };

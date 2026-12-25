@@ -31,8 +31,6 @@ heavy:
     max_bullet_speed_mps: 20.0
     speed_outlier_jump_mps: 2.0
     speed_filter_window: 3
-    # 重装枪口相对云台旋转中心偏置 [L_x 前伸, d_y 左偏, d_z 上偏]，单位 m。
-    muzzle_offset_barrel_m: [0.0, 0.0, 0.0]
 
   # 重装发射延迟（命令发布到弹丸实际出膛），单位 s；写 fire_delay_s 时同时覆盖高/低速两档。
   latency:

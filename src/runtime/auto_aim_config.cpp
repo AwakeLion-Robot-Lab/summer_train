@@ -388,15 +388,6 @@ AutoAimConfig loadAutoAimConfig(const std::string& path)
       readValue(ballistic, "max_bullet_speed_mps", config.heavy.max_bullet_speed_mps);
       readValue(ballistic, "speed_outlier_jump_mps", config.heavy.speed_outlier_jump_mps);
       readValue(ballistic, "speed_filter_window", config.heavy.speed_filter_window);
-      if (ballistic["muzzle_offset_barrel_m"]) {
-        const YAML::Node offset = ballistic["muzzle_offset_barrel_m"];
-        if (!offset.IsSequence() || offset.size() != 3) {
-          throw std::runtime_error(
-            "heavy.ballistic.muzzle_offset_barrel_m must be a 3-element sequence [L_x, d_y, d_z]");
-        }
-        config.heavy.muzzle_offset_barrel_m = Eigen::Vector3d{
-          offset[0].as<double>(), offset[1].as<double>(), offset[2].as<double>()};
-      }
     }
 
     const YAML::Node latency = heavy["latency"];
@@ -748,9 +739,6 @@ void applyHeavyModeOverrides(
   planner.quadratic_drag_coefficient = heavy.quadratic_drag_coefficient_per_m;
   if (heavy.linear_drag_coefficient_per_s) {
     planner.linear_drag_coefficient = *heavy.linear_drag_coefficient_per_s;
-  }
-  if (heavy.muzzle_offset_barrel_m) {
-    planner.muzzle_offset_barrel = *heavy.muzzle_offset_barrel_m;
   }
 
   // 3) 锁心等板规划覆写：始终瞄准预测车辆中心正前缘，关闭板内偏心瞄点

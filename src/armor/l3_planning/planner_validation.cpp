@@ -79,7 +79,6 @@ bool validPlannerConfig(const PlannerConfig& config) noexcept
     && config.gravity > 0.0
     && std::isfinite(config.quadratic_drag_coefficient)
     && config.quadratic_drag_coefficient >= 0.0
-    && config.muzzle_offset_barrel.allFinite()
     && std::isfinite(config.bullet_diameter)
     && config.bullet_diameter >= 0.0
     && std::isfinite(config.bullet_radius_margin_scale)

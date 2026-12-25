@@ -114,7 +114,6 @@ void testConfigLoadingAndOverrides()
         << "    max_bullet_speed_mps: 19.0\n"
         << "    speed_outlier_jump_mps: 2.5\n"
         << "    speed_filter_window: 3\n"
-        << "    muzzle_offset_barrel_m: [0.12, 0.0, 0.02]\n"
         << "  latency:\n"
         << "    fire_delay_s: 0.095\n"
         << "  mpc:\n"
@@ -155,7 +154,6 @@ void testConfigLoadingAndOverrides()
   expect(std::abs(tuning_heavy.latency.high_speed_fire_delay - 0.095) < 1e-9
          && std::abs(tuning_heavy.latency.low_speed_fire_delay - 0.095) < 1e-9,
          "heavy fire_delay_s must override both high and low delay");
-  expect(std::abs(tuning_heavy.planner.muzzle_offset_barrel.x() - 0.12) < 1e-9, "muzzle offset x mismatch");
   expect(fire_heavy.shoot_enable, "top-level fire.shoot_enable must be preserved");
   expect(fire_heavy.stop_fire_on_aim_error, "heavy stop_fire_on_aim_error must apply");
   expect(fire_heavy.use_ballistic_plate_hit_gate, "heavy ballistic plate hit gate must apply");

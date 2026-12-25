@@ -147,14 +147,6 @@ PlannerTuning loadPlannerTuning(const std::string& config_path)
     ballistic,
     "quadratic_drag_coefficient_per_m",
     config.quadratic_drag_coefficient);
-  if (ballistic && ballistic["muzzle_offset_barrel_m"]) {
-    const YAML::Node offset = ballistic["muzzle_offset_barrel_m"];
-    if (!offset.IsSequence() || offset.size() != 3) {
-      throw std::invalid_argument("ballistic.muzzle_offset_barrel_m must be a 3-element sequence [L_x, d_y, d_z]");
-    }
-    config.muzzle_offset_barrel = Eigen::Vector3d{
-      offset[0].as<double>(), offset[1].as<double>(), offset[2].as<double>()};
-  }
 
   const YAML::Node selection = root["selection"];
   // 兼容旧配置：单一门限同时作为两轴默认值；新分轴字段可分别覆盖。

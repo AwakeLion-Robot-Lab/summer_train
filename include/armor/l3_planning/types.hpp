@@ -231,7 +231,6 @@ struct AimReference {
   double gravity{9.80665};
   double drag_coefficient{0.0};            // 实际生效的等效阻尼 k_eff，s^-1
   double quadratic_drag_coefficient{0.0};  // 速度无关二次阻力常数 c_q，m^-1
-  Eigen::Vector3d muzzle_offset_barrel{Eigen::Vector3d::Zero()};
   // 有效受击面半尺寸。瞄点运动另扣 edge_margin，不能再次缩小这里的边界。
   double hit_half_width{0.0};
   double hit_half_height{0.0};
@@ -304,8 +303,6 @@ struct PlannerConfig {
   double linear_drag_coefficient{0.0};
   // 速度无关二次阻力常数 c_q = 0.5*rho*Cd*A/m，单位 m^-1（17mm≈0.0204，42mm≈0.0097）。
   double quadratic_drag_coefficient{0.0};
-  // 枪口出膛点相对云台旋转中心的偏置 [L_x 前伸, d_y 左偏, d_z 上偏]，单位 m。
-  Eigen::Vector3d muzzle_offset_barrel{Eigen::Vector3d::Zero()};
   // 弹丸直径（m）及有效受击面半径扣减系数；0 表示沿用质点近似（17mm 默认），42mm 重装设 0.042。
   double bullet_diameter{0.0};
   double bullet_radius_margin_scale{1.0};

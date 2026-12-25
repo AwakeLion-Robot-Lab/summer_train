@@ -280,7 +280,6 @@ std::optional<std::vector<ArmorCandidate>> generateArmorCandidates(
       request.enable_air_resistance = config.enable_air_resistance;
       request.linear_drag_coefficient = config.linear_drag_coefficient;
       request.quadratic_drag_coefficient = config.quadratic_drag_coefficient;
-      request.muzzle_offset_barrel = config.muzzle_offset_barrel;
       request.initial_pitch = initial_pitch;
       return ballistic_solver.solve(request);
     };
@@ -659,7 +658,6 @@ std::optional<CenterAimCandidate> generateCenterAimCandidate(
       request.enable_air_resistance = config.enable_air_resistance;
       request.linear_drag_coefficient = config.linear_drag_coefficient;
       request.quadratic_drag_coefficient = config.quadratic_drag_coefficient;
-      request.muzzle_offset_barrel = config.muzzle_offset_barrel;
       request.initial_pitch = initial_pitch;
       return request;
     };

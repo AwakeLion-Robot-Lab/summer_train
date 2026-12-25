@@ -21,7 +21,6 @@ PlanningStage::PlanningStage(PlanningConfig config) : config_(std::move(config))
   if (config_.max_iterations<1 || config_.max_iterations>100 ||
       !std::isfinite(config_.yaw_offset_rad) || !std::isfinite(config_.pitch_offset_rad) ||
       !std::isfinite(config_.quadratic_drag_coefficient) || config_.quadratic_drag_coefficient<0 ||
-      !config_.muzzle_offset_barrel.allFinite() ||
       (config_.enable_air_resistance && !has_rune_drag))
     throw std::invalid_argument("Invalid rune ballistic configuration");
 }

@@ -279,7 +279,6 @@ AimPlan Planner::plan(
         req.enable_air_resistance = config.enable_air_resistance;
         req.linear_drag_coefficient = config.linear_drag_coefficient;
         req.quadratic_drag_coefficient = config.quadratic_drag_coefficient;
-        req.muzzle_offset_barrel = config.muzzle_offset_barrel;
         const auto jac = BallisticSolver{}.positionJacobian(req, sel.ballistic);
         if (jac.valid) {
           const Eigen::Vector2d rates = jac.angles_position * sel.armor.velocity_world;
@@ -335,7 +334,6 @@ AimPlan Planner::plan(
     : 0.0;
   plan.quadratic_drag_coefficient =
     config.enable_air_resistance ? config.quadratic_drag_coefficient : 0.0;
-  plan.muzzle_offset_barrel = config.muzzle_offset_barrel;
   plan.bullet_diameter = config.bullet_diameter;
   plan.bullet_radius_margin_scale = config.bullet_radius_margin_scale;
   const auto& aim_config = config.in_plate_aim;
