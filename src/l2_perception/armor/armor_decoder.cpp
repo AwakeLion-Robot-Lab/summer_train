@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include <opencv2/dnn/dnn.hpp>
+
 namespace L2Perception
 {
 namespace
@@ -15,46 +17,21 @@ namespace
 struct DecodedCandidate
 {
   Armor detection;
-  cv::Rect2f bounds;
-  // 使用类别最大分数做 NMS 的排序和二次阈值过滤，保留该值以复现模型原行为。
+  cv::Rect bounds;
+  // SP 默认保存 objectness；显式兼容其他模型时也可保存类别最大分数。
   float nms_score{0.0F};
 };
 
-[[nodiscard]] float sigmoid(float value) noexcept
+double sigmoid(double value) noexcept
 {
-  if (value >= 0.0F) {
-    const float exp_value = std::exp(-value);
-    return 1.0F / (1.0F + exp_value);
+  if (value > 0.0) {
+    return 1.0 / (1.0 + std::exp(-value));
   }
-
-  const float exp_value = std::exp(value);
-  return exp_value / (1.0F + exp_value);
+  const double exp_value = std::exp(value);
+  return exp_value / (1.0 + exp_value);
 }
 
-[[nodiscard]] std::array<cv::Point2f, 4> sortCorners(std::array<cv::Point2f, 4> corners)
-{
-  // 模型不一定保证角点顺序。先按相对中心的角度环绕排序，再旋转到左上角起点。
-  // 对图像 y 向下的坐标系，结果为左上、右上、右下、左下，满足 PnP 约定。
-  cv::Point2f center{};
-  for (const auto& corner : corners) {
-    center += corner;
-  }
-  center *= 0.25F;
-
-  std::sort(corners.begin(), corners.end(), [&center](const cv::Point2f& left, const cv::Point2f& right) {
-    const float left_angle = std::atan2(left.y - center.y, left.x - center.x);
-    const float right_angle = std::atan2(right.y - center.y, right.x - center.x);
-    return left_angle < right_angle;
-  });
-
-  const auto top_left = std::min_element(corners.begin(), corners.end(), [](const cv::Point2f& left, const cv::Point2f& right) {
-    return left.x + left.y < right.x + right.y;
-  });
-  std::rotate(corners.begin(), top_left, corners.end());
-  return corners;
-}
-
-[[nodiscard]] cv::Rect2f boundsOf(const std::array<cv::Point2f, 4>& corners)
+cv::Rect boundsOf(const std::array<cv::Point2f, 4>& corners)
 {
   float min_x = std::numeric_limits<float>::max();
   float min_y = std::numeric_limits<float>::max();
@@ -66,17 +43,19 @@ struct DecodedCandidate
     max_x = std::max(max_x, corner.x);
     max_y = std::max(max_y, corner.y);
   }
-  return {min_x, min_y, max_x - min_x, max_y - min_y};
+  // SP-Vision 将浮点关键点直接构造成 cv::Rect，坐标和尺寸在此截断为整数。
+  return {static_cast<int>(min_x), static_cast<int>(min_y), static_cast<int>(max_x - min_x),
+          static_cast<int>(max_y - min_y)};
 }
 
-[[nodiscard]] float iou(const cv::Rect2f& first, const cv::Rect2f& second) noexcept
+float iou(const cv::Rect& first, const cv::Rect& second) noexcept
 {
   const float intersection = (first & second).area();
   const float union_area = first.area() + second.area() - intersection;
   return union_area > 0.0F ? intersection / union_area : 0.0F;
 }
 
-[[nodiscard]] bool finiteCorners(const std::array<cv::Point2f, 4>& corners) noexcept
+bool finiteCorners(const std::array<cv::Point2f, 4>& corners) noexcept
 {
   return std::all_of(corners.begin(), corners.end(), [](const cv::Point2f& point) {
     return std::isfinite(point.x) && std::isfinite(point.y);
@@ -85,25 +64,111 @@ struct DecodedCandidate
 
 }  // namespace
 
-ArmorDecoder::ArmorDecoder(ArmorDecoderConfig config)
-  : config_(std::move(config))
+std::size_t ArmorTensorContract::requiredFieldCount() const noexcept
 {
+  // objectness 缺失时它不占字段，也不参与这个下界。
+  const std::size_t objectness_fields = objectness_index ? *objectness_index + 1 : 0;
+  return std::max({corner_offset + 8, objectness_fields, color_offset + color_count,
+                   class_offset + class_count});
 }
 
-std::vector<Armor> ArmorDecoder::decode(
-  const InferenceResult& result,
-  const ImageTransform& transform) const
+ArmorDecoderConfig yolov5_22DecoderConfig() noexcept
 {
+  // 默认构造就是这套契约，这里显式写出来是为了和 yolov8_21 并排可读。
+  return ArmorDecoderConfig{};
+}
+
+ArmorDecoderConfig yolov8_21DecoderConfig() noexcept
+{
+  ArmorDecoderConfig config;
+  auto& contract = config.contract;
+  contract.output_name = "output0";
+  // [1, 21, 6300]：每一行是一个字段，每一列是一个候选。
+  contract.tensor_layout = ArmorTensorLayout::FieldsByCandidates;
+  // 行 0~3 颜色、4~12 九类、13~20 四角点；4 + 9 + 8 = 21，没有 objectness。
+  contract.color_offset = 0;
+  contract.color_count = 4;
+  contract.class_offset = 4;
+  contract.class_count = 9;
+  contract.corner_offset = 13;
+  contract.objectness_index.reset();
+  // YOLOV8 的分类头已经过 sigmoid，输出就在 0~1，不能再套一次。
+  contract.confidence_is_logit = false;
+
+  // 阈值取上游部署库的同名默认值（score_threshold 0.5、NMS IoU 0.2）。
+  // v5 的 objectness 和 v8 的类别分数分布不同，不能沿用 0.7/0.8。
+  config.confidence_threshold = 0.5F;
+  config.nms_score_threshold = 0.5F;
+  // 上游没有 NMS 后的第二道门限，取和初筛相同的值使其成为空操作。
+  config.minimum_confidence = 0.5F;
+  config.nms_iou_threshold = 0.2F;
+  return config;
+}
+
+std::optional<ArmorDecoderConfig> armorDecoderPreset(std::string_view name)
+{
+  if (name == "yolov5_22") {
+    return yolov5_22DecoderConfig();
+  }
+  if (name == "yolov8_21") {
+    return yolov8_21DecoderConfig();
+  }
+  return std::nullopt;
+}
+
+ArmorDecoderConfig armorDecoderConfigFor(const std::vector<InferenceOutputSpec>& outputs)
+{
+  // 按形状认而不是按输出名：名字随导出方式和 Runtime 版本变（2025.4 从 PyTorch
+  // 直转的 IR 输出没有名字），形状才是契约本身。两种排布的字段维不同，要求候选
+  // 维比字段维大，就不会互相认错；灯条关键点模型 [1, 11, A] 两边都不匹配。
+  if (outputs.size() == 1 && outputs.front().shape.size() == 3 &&
+      outputs.front().shape[0] == 1) {
+    const InferenceOutputSpec& output = outputs.front();
+    const auto& shape = output.shape;
+    for (auto preset : {yolov5_22DecoderConfig(), yolov8_21DecoderConfig()}) {
+      const bool candidates_first =
+        preset.contract.tensor_layout == ArmorTensorLayout::CandidatesByFields;
+      const std::size_t fields = candidates_first ? shape[2] : shape[1];
+      const std::size_t candidates = candidates_first ? shape[1] : shape[2];
+      if (fields == preset.contract.requiredFieldCount() && candidates > fields) {
+        preset.contract.output_name = output.name;
+        return preset;
+      }
+    }
+  }
+  throw std::runtime_error(
+    "unknown armor model output; expected a single [1, N, 22] (yolov5_22) or "
+    "[1, 21, N] (yolov8_21) tensor");
+}
+
+ArmorDecoder::ArmorDecoder(ArmorDecoderConfig config) : config_(std::move(config))
+{
+  std::array<bool, 4> used{};
+  for (const std::size_t index : config_.contract.corner_order) {
+    if (index >= used.size() || used[index]) {
+      throw std::invalid_argument("ArmorDecoder corner_order must be a permutation of 0, 1, 2, 3");
+    }
+    used[index] = true;
+  }
+}
+
+std::vector<Armor> ArmorDecoder::decode(const InferenceResult& result,
+                                        const ImageTransform& transform) const
+{
+  const ArmorTensorContract& contract = config_.contract;
+
   const InferenceTensor* output = nullptr;
-  if (config_.output_name.empty()) {
+  if (contract.output_name.empty()) {
     if (result.outputs.size() != 1) {
-      throw std::invalid_argument("ArmorDecoder requires output_name when a model has multiple outputs");
+      throw std::invalid_argument("ArmorDecoder requires output_name when a "
+                                  "model has multiple outputs");
     }
     output = &result.outputs.front();
   } else {
-    output = result.findOutput(config_.output_name);
+    output = result.findOutput(contract.output_name);
     if (output == nullptr) {
-      throw std::invalid_argument("ArmorDecoder could not find configured model output: " + config_.output_name);
+      throw std::invalid_argument("ArmorDecoder could not find configured model output: " +
+                                  contract.output_name);
     }
   }
 
@@ -118,130 +183,172 @@ std::vector<Armor> ArmorDecoder::decode(
     throw std::invalid_argument("ArmorDecoder only supports batch size one");
   }
 
+  const bool candidates_first = contract.tensor_layout == ArmorTensorLayout::CandidatesByFields;
   const std::size_t shape_offset = output->shape.size() == 3 ? 1 : 0;
-  const std::size_t candidate_count = config_.tensor_layout == ArmorTensorLayout::CandidatesByFields
-                                      ? output->shape[shape_offset]
-                                      : output->shape[shape_offset + 1];
-  const std::size_t field_count = config_.tensor_layout == ArmorTensorLayout::CandidatesByFields
-                                  ? output->shape[shape_offset + 1]
-                                  : output->shape[shape_offset];
-  const std::size_t required_fields = std::max({
-    config_.corner_offset + 8,
-    config_.confidence_index + 1,
-    config_.color_offset + config_.color_count,
-    config_.class_offset + config_.class_count});
-  if (field_count < required_fields) {
-    throw std::invalid_argument("ArmorDecoder configuration exceeds the model output field count");
+  const std::size_t candidate_count =
+    candidates_first ? output->shape[shape_offset] : output->shape[shape_offset + 1];
+  const std::size_t field_count =
+    candidates_first ? output->shape[shape_offset + 1] : output->shape[shape_offset];
+  // 要恰好相等而不是够用：字段多出来说明是别的契约，照读只会解出错位的角点。
+  // 例如带逐点可见度的 YOLOv8 [1, 25, N] 能过“够用”，却会把可见度当坐标读。
+  if (field_count != contract.requiredFieldCount()) {
+    throw std::invalid_argument("ArmorDecoder contract does not match the model output field count");
   }
 
   const std::span<const float> output_values = output->values();
   // 将 [candidate, field] 统一映射到连续数据下标，屏蔽两种常见导出布局差异。
   const auto valueAt = [&](std::size_t candidate, std::size_t field) {
-    if (config_.tensor_layout == ArmorTensorLayout::CandidatesByFields) {
-      return output_values[candidate * field_count + field];
+    return candidates_first ? output_values[candidate * field_count + field]
+                            : output_values[field * candidate_count + candidate];
+  };
+
+  const auto argmaxClass = [&](std::size_t candidate) {
+    std::size_t best = 0;
+    for (std::size_t index = 1; index < contract.class_count; ++index) {
+      if (valueAt(candidate, contract.class_offset + index) >
+          valueAt(candidate, contract.class_offset + best)) {
+        best = index;
+      }
     }
-    return output_values[field * candidate_count + candidate];
+    return best;
   };
 
   std::vector<DecodedCandidate> candidates;
   candidates.reserve(candidate_count);
   for (std::size_t candidate = 0; candidate < candidate_count; ++candidate) {
-    // 先筛低置信度候选，减少后续角点转换和 NMS 的工作量。
-    float confidence = valueAt(candidate, config_.confidence_index);
-    if (config_.confidence_is_logit) {
-      confidence = sigmoid(confidence);
+    // 先筛低置信度候选，减少后续角点转换和 NMS 的工作量。没有 objectness 的
+    // 模型必须先求类别 argmax 才拿得到置信度；有 objectness 的则把 argmax 推迟
+    // 到初筛之后——2.5 万个候选各多做 9 次比较不是可以忽略的开销。
+    std::size_t best_class = 0;
+    bool class_resolved = false;
+    double score = 0.0;
+    if (contract.objectness_index) {
+      score = valueAt(candidate, *contract.objectness_index);
+    } else {
+      best_class = argmaxClass(candidate);
+      class_resolved = true;
+      score = valueAt(candidate, contract.class_offset + best_class);
     }
-    if (!std::isfinite(confidence) || confidence < config_.confidence_threshold) {
+    if (contract.confidence_is_logit) {
+      score = sigmoid(score);
+    }
+    if (!std::isfinite(score) || score < config_.confidence_threshold) {
       continue;
     }
+    const float confidence = static_cast<float>(score);
 
-    std::array<cv::Point2f, 4> model_corners{};
-    for (std::size_t corner = 0; corner < model_corners.size(); ++corner) {
-      float x = valueAt(candidate, config_.corner_offset + corner * 2);
-      float y = valueAt(candidate, config_.corner_offset + corner * 2 + 1);
-      if (config_.coordinates_are_normalized) {
+    std::array<cv::Point2f, 4> raw_model_corners{};
+    for (std::size_t corner = 0; corner < raw_model_corners.size(); ++corner) {
+      float x = valueAt(candidate, contract.corner_offset + corner * 2);
+      float y = valueAt(candidate, contract.corner_offset + corner * 2 + 1);
+      if (contract.coordinates_are_normalized) {
         x *= static_cast<float>(transform.model_size.width);
         y *= static_cast<float>(transform.model_size.height);
       }
-      model_corners[corner] = {x, y};
+      raw_model_corners[corner] = {x, y};
     }
-    if (!finiteCorners(model_corners)) {
+    if (!finiteCorners(raw_model_corners)) {
       continue;
     }
 
     Armor detection;
-    // 先在模型坐标排序，再通过同帧 letterbox 变换还原到原图坐标。
-    detection.corners = sortCorners(model_corners);
-    for (auto& corner : detection.corners) {
-      corner = transform.modelToSource(corner);
+    // SP-Vision 明确按 0、3、2、1 重排模型点。这里不再按几何位置重新排序，
+    // 避免强透视或异常点让角点身份发生跳变。
+    for (std::size_t corner = 0; corner < detection.corners.size(); ++corner) {
+      detection.corners[corner] =
+          transform.modelToSource(raw_model_corners[contract.corner_order[corner]]);
+      detection.center += detection.corners[corner];
     }
+    detection.center = detection.center * 0.25F;
     detection.confidence = confidence;
 
     // 颜色/类别一般是 logits；比较大小求 argmax 无需先做 softmax。
-    if (config_.color_count > 0) {
+    if (contract.color_count > 0) {
       std::size_t best_color = 0;
-      for (std::size_t color = 1; color < config_.color_count; ++color) {
-        if (valueAt(candidate, config_.color_offset + color)
-            > valueAt(candidate, config_.color_offset + best_color)) {
+      for (std::size_t color = 1; color < contract.color_count; ++color) {
+        if (valueAt(candidate, contract.color_offset + color) >
+            valueAt(candidate, contract.color_offset + best_color)) {
           best_color = color;
         }
       }
-      if (static_cast<int>(best_color) == config_.red_color_index) {
+      if (static_cast<int>(best_color) == contract.red_color_index) {
         detection.color = ArmorColor::Red;
-      } else if (static_cast<int>(best_color) == config_.blue_color_index) {
+      } else if (static_cast<int>(best_color) == contract.blue_color_index) {
         detection.color = ArmorColor::Blue;
       }
     }
 
-    float best_class_score = confidence;
-    if (config_.class_count > 0) {
-      std::size_t best_class = 0;
-      for (std::size_t class_index = 1; class_index < config_.class_count; ++class_index) {
-        if (valueAt(candidate, config_.class_offset + class_index)
-            > valueAt(candidate, config_.class_offset + best_class)) {
-          best_class = class_index;
-        }
-      }
-      detection.class_id = static_cast<int>(best_class) + config_.class_id_offset;
-      best_class_score = valueAt(candidate, config_.class_offset + best_class);
+    // 无 objectness 的模型这里不会重复求 argmax，初筛时已经算过。
+    if (!class_resolved) {
+      best_class = argmaxClass(candidate);
     }
+    detection.class_id = static_cast<int>(best_class) + contract.class_id_offset;
 
-    // NMSBoxes 不是按 objectness 排序，而是按最大类别分数排序；
-    // 同时类别分数低于 0.65 的候选会被 NMSBoxes 丢弃。这里显式复现该行为。
-    const float nms_score = config_.nms_score_source == ArmorNmsScoreSource::ClassScore
-                              ? best_class_score
-                              : confidence;
-    if (!std::isfinite(nms_score) || nms_score < config_.nms_score_threshold) {
+    // NMS 分数就是候选置信度本身。SP 用 sigmoid(objectness)，YOLOV8 用类别
+    // 最大分，两者都已经由上面的 confidence 表示，不需要再开一个来源开关。
+    if (confidence < config_.nms_score_threshold) {
       continue;
     }
+    const float nms_score = confidence;
 
-    const cv::Rect2f bounds = boundsOf(detection.corners);
+    const cv::Rect bounds = boundsOf(detection.corners);
     if (bounds.width <= 0.0F || bounds.height <= 0.0F) {
       continue;
     }
     candidates.push_back({.detection = detection, .bounds = bounds, .nms_score = nms_score});
   }
 
-  // 贪心 NMS：高置信度框优先保留，后续高度重叠候选被抑制。
-  std::sort(candidates.begin(), candidates.end(), [](const DecodedCandidate& left, const DecodedCandidate& right) {
-    return left.nms_score > right.nms_score;
-  });
+  std::vector<const DecodedCandidate*> kept_candidates;
+  if (!config_.class_aware_nms) {
+    // 默认路径直接调用与 SP-Vision 相同的 OpenCV NMSBoxes。
+    std::vector<cv::Rect> boxes;
+    std::vector<float> scores;
+    boxes.reserve(candidates.size());
+    scores.reserve(candidates.size());
+    for (const auto& candidate : candidates) {
+      boxes.push_back(candidate.bounds);
+      scores.push_back(candidate.nms_score);
+    }
 
-  std::vector<Armor> detections;
-  for (const auto& candidate : candidates) {
-    bool suppressed = false;
-    for (const auto& kept : detections) {
-      if (config_.class_aware_nms
-          && (candidate.detection.class_id != kept.class_id || candidate.detection.color != kept.color)) {
-        continue;
+    std::vector<int> kept_indices;
+    cv::dnn::NMSBoxes(boxes, scores, config_.nms_score_threshold, config_.nms_iou_threshold,
+                      kept_indices);
+    kept_candidates.reserve(kept_indices.size());
+    for (const int index : kept_indices) {
+      kept_candidates.push_back(&candidates[static_cast<std::size_t>(index)]);
+    }
+  } else {
+    // 非默认兼容路径：不同颜色/类别分别进行贪心 NMS。
+    std::sort(candidates.begin(), candidates.end(),
+              [](const DecodedCandidate& left, const DecodedCandidate& right) {
+                return left.nms_score > right.nms_score;
+              });
+
+    for (const auto& candidate : candidates) {
+      bool suppressed = false;
+      for (const auto* kept : kept_candidates) {
+        if (candidate.detection.class_id != kept->detection.class_id ||
+            candidate.detection.color != kept->detection.color) {
+          continue;
+        }
+        if (iou(candidate.bounds, kept->bounds) > config_.nms_iou_threshold) {
+          suppressed = true;
+          break;
+        }
       }
-      if (iou(candidate.bounds, boundsOf(kept.corners)) > config_.nms_iou_threshold) {
-        suppressed = true;
-        break;
+      if (!suppressed) {
+        kept_candidates.push_back(&candidate);
       }
     }
-    if (!suppressed) {
-      detections.push_back(candidate.detection);
+  }
+
+  // 先完整执行 NMS，再应用 SP demo 的 min_confidence (> 0.8)。这个顺序与
+  // YOLOV5::parse() -> check_name() 一致。
+  std::vector<Armor> detections;
+  detections.reserve(kept_candidates.size());
+  for (const auto* candidate : kept_candidates) {
+    if (candidate->detection.confidence > config_.minimum_confidence) {
+      detections.push_back(candidate->detection);
     }
   }
   return detections;

@@ -1,65 +1,73 @@
 #pragma once
 
-#include "l1_sensor/serial/robot_state.hpp"
-#include "l3_estimation/types.hpp"
-#include "l4_planning/planner.hpp"
+#include "l3_estimation/armor/target_estimator.hpp"
+#include "l4_planning/types.hpp"
 #include "l5_control/reject_reason.hpp"
 
-#include <chrono>
+#include <numbers>
 #include <optional>
 #include <vector>
 
 namespace L5Control {
 
 struct FireConfig {
-  // 第一阶段必须保持 false；完成验收后由实车配置显式修改。
+  // 总开火开关；关闭时仍计算 fire_feasible，便于无弹调试。
   bool shoot_enable{false};
 
-  std::optional<double> bullet_diameter;  // meter; 17 mm projectile = 0.017
-  std::optional<double> min_bullet_speed;  // meter per second
-  std::optional<double> max_bullet_speed;  // meter per second
-  std::optional<double> heat_limit;
-
-  std::optional<double> min_yaw;
-  std::optional<double> max_yaw;
-  std::optional<double> min_pitch;
-  std::optional<double> max_pitch;
-
-  std::chrono::milliseconds max_robot_state_age{50};
-  std::chrono::milliseconds max_gimbal_pose_age{20};
-
-  [[nodiscard]] bool parametersReady() const noexcept
-  {
-    return bullet_diameter.has_value() && min_bullet_speed.has_value() &&
-           max_bullet_speed.has_value() && heat_limit.has_value() &&
-           min_yaw.has_value() && max_yaw.has_value() &&
-           min_pitch.has_value() && max_pitch.has_value();
-  }
+  // 装甲板尺寸单位为米，用于把可命中区域换算为角度容差。
+  double armor_width_small{0.135};
+  double armor_width_big{0.230};
+  double armor_height{0.125};
+  double hit_margin_ratio{0.6};  // 只使用板面中心区域，范围 (0, 1]
+  double min_yaw_tolerance{0.5 * std::numbers::pi / 180.0};
+  double min_pitch_tolerance{0.5 * std::numbers::pi / 180.0};
 };
 
 struct FireInput {
-  std::optional<L3Estimation::TargetState> target;
+  std::optional<L3Estimation::TrackedTarget> target;
+  L3Estimation::TrackState track_state{L3Estimation::TrackState::Lost};
   L4Planning::Plan plan;
-  L1Sensor::RobotState robot_state;
 
-  std::chrono::steady_clock::time_point now{};
+  // 必须是 L1 回传的实际云台角，而不是上一帧命令值。
   double actual_yaw{0.0};
   double actual_pitch{0.0};
 
-  bool calibration_ready{false};
-  bool serial_fresh{false};
-  bool gimbal_pose_fresh{false};
-  bool armor_switching{false};
+  // 当前规划 yaw 相对上一条下发命令是否超过连续性阈值。
   bool command_jump{false};
 };
 
+struct AimTolerance {
+  double yaw{0.0};    // rad
+  double pitch{0.0};  // rad
+  bool valid{false};
+};
+
 struct FireDecision {
-  // fire_feasible 记录理论窗口；shoot 是考虑 shoot_enable 后的实际下发值。
+  // fire_feasible 不考虑 shoot_enable；shoot 是最终下发值。
   bool fire_feasible{false};
   bool shoot{false};
+  AimTolerance tolerance;
+  double yaw_error{0.0};
+  double pitch_error{0.0};
   std::vector<RejectReason> reasons;
 };
 
-bool shouldFire(const L4Planning::AimPlan& plan);
+class FireDecider {
+public:
+  explicit FireDecider(FireConfig config = {}) noexcept;
+
+  [[nodiscard]] FireDecision decide(const FireInput& input) const;
+  // 根据实体板尺寸、距离和朝向计算本帧 yaw/pitch 容差。
+  // 命中窗口。要板型定宽高，还要类别定后仰角——前哨站的板反着倾。
+  AimTolerance tolerance(
+    const L4Planning::Plan& plan, L3Estimation::ArmorType type,
+    L3Estimation::ArmorName name) const noexcept;
+  const FireConfig& config() const noexcept { return config_; }
+  // 在线调参：只换配置副本，不碰内部状态。shoot_enable 仍建议只在 YAML 改。
+  void setConfig(const FireConfig& config) noexcept { config_ = config; }
+
+private:
+  FireConfig config_;
+};
 
 }  // namespace L5Control

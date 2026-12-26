@@ -1,85 +1,93 @@
-#include "l3_estimation/types.hpp"
-#include "l4_planning/latency_compensator.hpp"
+#include "l3_estimation/armor/types.hpp"
+#include "l3_estimation/armor/target_estimator.hpp"
 #include "l4_planning/types.hpp"
 #include "l5_control/reject_reason.hpp"
 #include "l6_telemetry/auto_aim_trace.hpp"
 #include "runtime/auto_aim_config.hpp"
 
 #include <cmath>
+#include <chrono>
 #include <iostream>
-#include <limits>
 #include <type_traits>
 
 int main()
 {
-  static_assert(std::is_same_v<L4Planning::Plan, L4Planning::AimPlan>);
+  static_assert(std::is_same_v<
+    L3Estimation::Armor, L3Estimation::ArmorObservation>);
 
-  L3Estimation::TargetState target;
-  target.center = {1.0, 2.0, 3.0};
-  target.velocity = {4.0, 5.0, 6.0};
-  target.yaw = 0.7;
-  target.yaw_rate = 0.8;
-  target.radius = 0.22;
-
-  const bool state_order_ok =
-    target.center.x() == 1.0 && target.velocity.x() == 4.0 &&
-    target.center.y() == 2.0 && target.velocity.y() == 5.0 &&
-    target.center.z() == 3.0 && target.velocity.z() == 6.0 &&
-    target.yaw == 0.7 && target.yaw_rate == 0.8 &&
-    target.radius == 0.22 &&
-    target.covariance.rows() == L3Estimation::STATE_DIM &&
-    target.covariance.cols() == L3Estimation::STATE_DIM;
-  if (!state_order_ok) {
-    std::cerr << "Target state order is incorrect\n";
+  L4Planning::Delay delay;
+  delay.image_to_plan = 0.001;
+  delay.plan_to_send = 0.002;
+  delay.send_to_control = 0.003;
+  delay.control_to_fire = 0.004;
+  delay.fire_to_hit = 0.010;
+  if (std::abs(delay.beforeFire() - 0.010) > 1e-12 ||
+      std::abs(delay.total() - 0.020) > 1e-12) {
+    std::cerr << "Delay aggregation is incorrect\n";
     return 1;
   }
 
-  const auto image_time = L4Planning::TimePoint{std::chrono::milliseconds{100}};
-  const auto command_time = image_time + std::chrono::milliseconds{6};
-  L4Planning::LatencyConfig latency_config;
-  const L4Planning::LatencyCompensator latency_compensator{latency_config};
-  const auto latency = latency_compensator.calculate(
-    L4Planning::Delay{image_time, command_time, 0.010});
-  if (!latency.valid ||
-      std::abs(latency.delay.beforeFire() - 0.006) > 1e-12 ||
-      std::abs(latency.delay.total() - 0.016) > 1e-12) {
-    std::cerr << "Delay aggregation is incorrect\n";
-    return 2;
-  }
-  if (latency_compensator.calculate(
-        L4Planning::Delay{command_time, image_time, 0.0}).valid) {
-    std::cerr << "Invalid latency input was accepted\n";
-    return 2;
-  }
-  if (latency_compensator.calculate(
-        L4Planning::Delay{
-          image_time, command_time,
-          std::numeric_limits<double>::quiet_NaN()}).valid ||
-      latency_compensator.calculate(
-        L4Planning::Delay{
-          image_time, command_time,
-          std::numeric_limits<double>::infinity()}).valid ||
-      latency_compensator.calculate(
-        L4Planning::Delay{image_time, command_time, -0.001}).valid) {
-    std::cerr << "Invalid fire delay was accepted\n";
+  runtime::AutoAimConfig config;
+  if (config.fire.shoot_enable) {
+    std::cerr << "Auto aim configuration is not safe by default\n";
     return 2;
   }
 
-  runtime::AutoAimConfig config;
-  L1Sensor::CameraCalibration calibration;
-  if (config.fire.shoot_enable || config.fireReady(calibration)) {
-    std::cerr << "Auto aim configuration is not safe by default\n";
+  L3Estimation::Armor observation;
+  observation.name = L3Estimation::ArmorName::Infantry3;
+  observation.type = L3Estimation::ArmorType::Small;
+  observation.xyz_in_world = {1.0, 0.0, 0.0};
+  observation.ypr_in_world = {0.0, 0.0, 0.0};
+  observation.ypd_in_world = {0.0, 0.0, 1.0};
+  const auto timestamp = std::chrono::steady_clock::now();
+
+  L3Estimation::TrackedTarget tracked_target(
+    observation, timestamp, 0.2, 4, Eigen::VectorXd::Ones(L3Estimation::TrackedTarget::kStateSize));
+
+  // 状态的元素顺序是 L3/L4 之间的硬契约：
+  // [xc, vx, yc, vy, z, vz, yaw, v_yaw, r1, r2-r1, z2-z1, dz1, dz2]。
+  // 前十一维顺序不可改（L4 按下标读），末两维是三板车的板间高度差。
+  // 观测在 (1, 0, 0)、板 yaw 为 0、半径 0.2，所以旋转中心是 (1.2, 0, 0)。
+  const Eigen::VectorXd x0 = tracked_target.ekf_x();
+  const bool state_order_ok =
+    x0.size() == L3Estimation::TrackedTarget::kStateSize &&
+    std::abs(x0[0] - 1.2) < 1e-12 && x0[1] == 0.0 &&
+    std::abs(x0[2]) < 1e-12 && x0[3] == 0.0 && x0[4] == 0.0 && x0[5] == 0.0 &&
+    x0[6] == 0.0 && x0[7] == 0.0 && std::abs(x0[8] - 0.2) < 1e-12;
+  if (!state_order_ok) {
+    std::cerr << "TrackedTarget state order is incorrect\n";
     return 3;
   }
 
+  // jumped 是粘滞的：还没关联到 0 号以外的板时保持 false，L4 据此只瞄
+  // 当前观测到的那块板。
+  if (tracked_target.jumped || tracked_target.armor_num() != 4 ||
+      tracked_target.t() != timestamp) {
+    std::cerr << "TrackedTarget initial contract is incorrect\n";
+    return 4;
+  }
+
+  tracked_target.predict(0.01);
+  tracked_target.update(observation);
+  if (tracked_target.armor_xyza_list().size() != 4 ||
+      tracked_target.name != observation.name ||
+      !tracked_target.ekf_x().allFinite() ||
+      !tracked_target.ekf().P.allFinite()) {
+    std::cerr << "TrackedTarget update contract is incorrect\n";
+    return 5;
+  }
+
   L6Telemetry::AimTrace trace;
-  trace.target = target;
-  trace.plan.target_id = 3;
+  trace.target = tracked_target;
+  trace.track_state = L3Estimation::TrackState::Tracking;
+  trace.plan.status = L4Planning::PlanStatus::TrackOnly;
+  trace.plan.reason = L4Planning::PlanError::BadBulletSpeed;
   trace.fire.reasons.push_back(L5Control::RejectReason::ShootDisabled);
-  if (!trace.target || trace.plan.target_id != 3 ||
+  if (!trace.target || !trace.plan.valid() || trace.plan.fireAdmissible() ||
+      trace.track_state != L3Estimation::TrackState::Tracking ||
       L5Control::toString(trace.fire.reasons.front()) != "shoot_disabled") {
     std::cerr << "AimTrace data contract is incorrect\n";
-    return 4;
+    return 6;
   }
 
   std::cout << "Auto aim data types smoke test passed\n";

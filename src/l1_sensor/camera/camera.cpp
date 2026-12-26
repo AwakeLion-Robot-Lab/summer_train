@@ -1,5 +1,4 @@
 #include "l1_sensor/camera/camera.hpp"
-#include "l1_sensor/camera/talos_camera.hpp"
 
 #include <stdexcept>
 
@@ -13,6 +12,8 @@ namespace L1Sensor {
 Camera::Camera(const std::string &config_path) {
   const auto config = tools::load(config_path);
   const auto camera_name = tools::read<std::string>(config, "camera_name");
+  const auto exposure_ms = tools::read<double>(config, "exposure_ms");
+  const auto vid_pid = tools::read<std::string>(config, "vid_pid");
 
   if (const auto calibration = config["calibration"]) {
     calibration_ =
@@ -23,14 +24,6 @@ Camera::Camera(const std::string &config_path) {
                          "distortion_coefficients",
                          calibration_->distortion_coefficients.total());
   }
-
-  if (camera_name == "talos") {
-    camera_ = std::make_unique<TalosCamera>(config_path);
-    return;
-  }
-
-  const auto exposure_ms = tools::read<double>(config, "exposure_ms");
-  const auto vid_pid = tools::read<std::string>(config, "vid_pid");
 
   if (camera_name == "hikrobot") {
     const auto gain = tools::read<double>(config, "gain");
@@ -60,6 +53,17 @@ void Camera::stop() {
   if (camera_) {
     camera_->stop();
   }
+}
+
+CameraStats Camera::stats() const {
+  return camera_ ? camera_->stats() : CameraStats{};
+}
+
+bool Camera::setExposureGain(double exposure_ms, double gain) {
+  if (!camera_) {
+    return false;
+  }
+  return camera_->setExposureGain(exposure_ms, gain);
 }
 
 const std::optional<CameraCalibration> &Camera::calibration() const noexcept {

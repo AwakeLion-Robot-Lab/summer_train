@@ -51,9 +51,7 @@ bool SerialWorker::start() {
     return false;
   }
 
-  L6Telemetry::logInfo(
-      "serial worker started", config_.device,
-      "tx", config_.tx_enable ? "enabled" : "disabled");
+  L6Telemetry::logInfo("serial worker started", config_.device);
   return true;
 }
 
@@ -107,6 +105,10 @@ bool SerialWorker::packetLossCheckEnable() const {
 // 获取协议层累计检测到的丢包数量。
 std::uint64_t SerialWorker::droppedPacketCount() const {
   return protocol_.droppedPacketCount();
+}
+
+std::uint64_t SerialWorker::skippedByteCount() const {
+  return protocol_.skippedByteCount();
 }
 
 // 返回成功完整写入底层串口的控制帧数量；不代表下位机已经执行该命令。
@@ -182,6 +184,7 @@ void SerialWorker::rxLoop() {
         gimbal_history_.pop_front();
       }
     }
+    pose_cv_.notify_all();
   }
 }
 
@@ -247,9 +250,76 @@ void SerialWorker::txLoop() {
   }
 }
 
+// 把下位机上报的姿态转换成 L3 需要的 barrel -> world。
+//
+// 本项目 world 直接取 imu_abs（IMU 轴向），barrel 则是独立定义的右手系，
+// 因此两者之间就是一次普通的链式复合，而不是相似变换：
+//   R_world_barrel = R_world_imu * R_imu_barrel
+// 只有当 world 自身也跟着 barrel 一起重标记时（例如 sp_vision）才会退化成
+// R_imu_barrel^T * R_world_imu * R_imu_barrel，本项目不采用那套约定。
+//
+// 这一步必须留在 L1：L3 收到的姿态必须已经是 barrel -> world，否则每个用到
+// gimbalPoseAt 的下游都要各自补一遍轴向转换。
+Eigen::Quaterniond SerialWorker::toBarrelPose(
+    const Eigen::Quaterniond &q_world_imu) const {
+  if (!config_.imuBarrelRotationNeeded()) {
+    return q_world_imu.normalized();
+  }
+
+  const Eigen::Matrix3d R_world_barrel =
+      q_world_imu.toRotationMatrix() * config_.R_imu_barrel;
+  return Eigen::Quaterniond(R_world_barrel).normalized();
+}
+
 // 按时间戳查询云台姿态；找到前后两帧 RPY 后再转四元数并 slerp。
-std::optional<Eigen::Quaterniond> SerialWorker::gimbalPoseAt(
+std::optional<Eigen::Quaterniond> SerialWorker::latestGimbalPose() const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (gimbal_history_.empty()) {
+    return std::nullopt;
+  }
+  const auto &state = gimbal_history_.back();
+  return toBarrelPose(L6Telemetry::rpyToQuaternion(state.rpy.roll,
+                                                   state.rpy.pitch,
+                                                   state.rpy.yaw));
+}
+
+std::uint64_t SerialWorker::poseBeforeHistoryCount() const {
+  return pose_before_history_count_.load();
+}
+
+std::uint64_t SerialWorker::poseAfterHistoryCount() const {
+  return pose_after_history_count_.load();
+}
+
+// 图像时刻对应的姿态包时间戳。
+std::chrono::steady_clock::time_point SerialWorker::poseTime(
     std::chrono::steady_clock::time_point timestamp) const {
+  return timestamp + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                         std::chrono::duration<double, std::milli>(
+                             config_.pose_delay_ms));
+}
+
+bool SerialWorker::poseReady(
+    std::chrono::steady_clock::time_point timestamp) const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return !gimbal_history_.empty() &&
+         gimbal_history_.back().timestamp >= poseTime(timestamp);
+}
+
+bool SerialWorker::waitPose(
+    std::chrono::steady_clock::time_point timestamp) const {
+  const auto target = poseTime(timestamp);
+  std::unique_lock<std::mutex> lock(state_mutex_);
+  return pose_cv_.wait_for(
+      lock, std::chrono::milliseconds(config_.pose_wait_ms), [&] {
+        return !gimbal_history_.empty() &&
+               gimbal_history_.back().timestamp >= target;
+      });
+}
+
+std::optional<Eigen::Quaterniond> SerialWorker::gimbalPoseAt(
+    std::chrono::steady_clock::time_point image_time) const {
+  const auto timestamp = poseTime(image_time);
   std::lock_guard<std::mutex> lock(state_mutex_);
 
   if (gimbal_history_.empty()) {
@@ -257,19 +327,26 @@ std::optional<Eigen::Quaterniond> SerialWorker::gimbalPoseAt(
     return std::nullopt;
   }
 
+  // 先在 IMU 约定下完成 slerp，最后统一右乘一次 R_imu_barrel。
+  // 右乘常量与 slerp 可交换（slerp(q1*C, q2*C, t) == slerp(q1, q2, t)*C），
+  // 所以插值前转还是插值后转结果一致，转一次更省。
   const auto to_quaternion = [](const RobotState &state) {
     return L6Telemetry::rpyToQuaternion(state.rpy.roll, state.rpy.pitch,
                                         state.rpy.yaw);
   };
 
+  // 两个越界分支都退化为边界姿态。这一路每帧都会走到（相机时间戳没有补
+  // 曝光与传输耗时，约等于"现在"，而最新姿态采样平均已有半个采样周期的年龄），
+  // 所以逐帧打印会把真正的告警冲掉——这里只累加计数器，频次用
+  // poseAfterHistoryCount() 观察，遥测里也发了出去。
   if (timestamp <= gimbal_history_.front().timestamp) {
-    L6Telemetry::logDebug("gimbal pose before history");
-    return to_quaternion(gimbal_history_.front());
+    pose_before_history_count_.fetch_add(1, std::memory_order_relaxed);
+    return toBarrelPose(to_quaternion(gimbal_history_.front()));
   }
 
   if (timestamp >= gimbal_history_.back().timestamp) {
-    L6Telemetry::logDebug("gimbal pose after history");
-    return to_quaternion(gimbal_history_.back());
+    pose_after_history_count_.fetch_add(1, std::memory_order_relaxed);
+    return toBarrelPose(to_quaternion(gimbal_history_.back()));
   }
 
   const auto upper = std::lower_bound(
@@ -291,15 +368,15 @@ std::optional<Eigen::Quaterniond> SerialWorker::gimbalPoseAt(
       std::chrono::duration<double>(after.timestamp - before.timestamp).count();
   if (interval <= 0.0) {
     L6Telemetry::logWarn("gimbal pose interval invalid");
-    return to_quaternion(before);
+    return toBarrelPose(to_quaternion(before));
   }
 
   const double elapsed =
       std::chrono::duration<double>(timestamp - before.timestamp).count();
   const double ratio = elapsed / interval;
 
-  return L6Telemetry::slerpQuaternion(to_quaternion(before),
-                                      to_quaternion(after), ratio);
+  return toBarrelPose(L6Telemetry::slerpQuaternion(
+      to_quaternion(before), to_quaternion(after), ratio));
 }
 
 } // namespace L1Sensor

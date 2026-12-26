@@ -8,7 +8,7 @@
 
 #include "CameraApi.h"
 #include "l1_sensor/camera/camera.hpp"
-#include "latesbuffer.hpp"
+#include "latest_buffer.hpp"
 
 namespace io
 {
@@ -22,6 +22,8 @@ public:
     std::chrono::steady_clock::time_point & timestamp,
     std::chrono::milliseconds timeout) override;
   void stop() override;
+  L1Sensor::CameraStats stats() const override;
+  bool setExposureGain(double exposure_ms, double gain) override;
 
 private:
   struct CameraData
@@ -36,6 +38,7 @@ private:
   int width_ = 0;
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> healthy_{false};
+  std::atomic<std::uint64_t> captured_frames_{0};
   std::thread capture_thread_;
   std::thread daemon_thread_;
   tools::LatestBuffer<CameraData> buffer_;
