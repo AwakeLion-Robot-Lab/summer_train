@@ -27,6 +27,8 @@ from collections import deque
 
 from flask import Flask, Response, jsonify, render_template, request
 
+from .calibration_api import calibration_bp
+
 
 def bounded_env_int(name: str, default: int, lower: int, upper: int) -> int:
     try:
@@ -56,6 +58,7 @@ JSON_CACHE_TTL = 0.05
 app = Flask(__name__, template_folder="templates", static_folder="static")
 # 调试台经常与后端同时更新；禁用静态长缓存，避免旧 JS 配新 HTML。
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+app.register_blueprint(calibration_bp)
 
 _latest_jpeg: bytes | None = None
 _latest_seq = 0

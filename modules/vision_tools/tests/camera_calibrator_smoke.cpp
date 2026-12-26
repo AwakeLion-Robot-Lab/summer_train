@@ -208,8 +208,28 @@ int main()
       || !std::filesystem::exists(
         result.output_directory / "coverage.png")
       || !std::filesystem::exists(
+        result.output_directory / "residual_field.png")
+      || !std::filesystem::exists(
         result.output_directory / "reprojection_errors.png")) {
     return fail(6, "Calibration diagnostics were not generated");
+  }
+
+  // Verify fast pre-calibration scan and Releasing-Object (RO) mode.
+  const auto scan = vision_tools::scanCalibrationImages(options);
+  if (scan.discovered_images != 24 || scan.quality_images < 15
+      || scan.coverage.grid_counts.size() != 24) {
+    return fail(7, "Fast calibration dataset scan produced invalid results");
+  }
+  const std::string scan_json = vision_tools::formatScanResultJson(scan);
+  if (scan_json.find("\"x_progress\"") == std::string::npos) {
+    return fail(8, "Scan JSON output is missing coverage fields");
+  }
+
+  options.use_releasing_object = true;
+  options.bootstrap_iterations = 0;
+  const auto ro_result = vision_tools::calibrateCameraImages(options);
+  if (!ro_result.used_releasing_object || ro_result.rms > 0.5) {
+    return fail(9, "Releasing-Object calibration failed on synthetic dataset");
   }
 
   std::cout << "Camera calibrator smoke test passed\n";

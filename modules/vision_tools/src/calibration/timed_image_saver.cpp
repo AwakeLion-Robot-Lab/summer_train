@@ -110,6 +110,30 @@ TimedImageSaver::TimedImageSaver(TimedImageSaverConfig config)
   session_directory_ = createUniqueSessionDirectory(config_.output_dir);
 }
 
+bool TimedImageSaver::writePng(
+  const cv::Mat& image,
+  std::chrono::steady_clock::time_point timestamp)
+{
+  const auto image_path =
+    nextImagePath(session_directory_, next_file_index_);
+  try {
+    if (!cv::imwrite(image_path.string(), image)) {
+      throw std::runtime_error(
+        "OpenCV failed to write PNG: " + image_path.string());
+    }
+  } catch (const cv::Exception& error) {
+    throw std::runtime_error(
+      "failed to write PNG '" + image_path.string()
+      + "': " + error.what());
+  }
+
+  last_saved_timestamp_ = timestamp;
+  last_saved_filename_ = image_path.filename().string();
+  ++next_file_index_;
+  ++saved_count_;
+  return true;
+}
+
 bool TimedImageSaver::save(
   const cv::Mat& image,
   std::chrono::steady_clock::time_point timestamp)
@@ -132,23 +156,34 @@ bool TimedImageSaver::save(
     }
   }
 
-  const auto image_path =
-    nextImagePath(session_directory_, next_file_index_);
-  try {
-    if (!cv::imwrite(image_path.string(), image)) {
-      throw std::runtime_error(
-        "OpenCV failed to write PNG: " + image_path.string());
-    }
-  } catch (const cv::Exception& error) {
-    throw std::runtime_error(
-      "failed to write PNG '" + image_path.string()
-      + "': " + error.what());
-  }
+  return writePng(image, timestamp);
+}
 
-  last_saved_timestamp_ = timestamp;
-  ++next_file_index_;
-  ++saved_count_;
-  return true;
+bool TimedImageSaver::saveNow(
+  const cv::Mat& image,
+  std::chrono::steady_clock::time_point timestamp)
+{
+  if (image.empty()) {
+    return false;
+  }
+  if (!last_observed_timestamp_ || timestamp > *last_observed_timestamp_) {
+    last_observed_timestamp_ = timestamp;
+  }
+  return writePng(image, timestamp);
+}
+
+void TimedImageSaver::setFps(double fps)
+{
+  if (!std::isfinite(fps) || fps <= 0.0) {
+    throw std::invalid_argument(
+      "image capture fps must be a finite positive number");
+  }
+  config_.fps = fps;
+}
+
+double TimedImageSaver::fps() const noexcept
+{
+  return config_.fps;
 }
 
 const std::filesystem::path&
@@ -160,6 +195,11 @@ TimedImageSaver::sessionDirectory() const noexcept
 std::uint64_t TimedImageSaver::savedCount() const noexcept
 {
   return saved_count_;
+}
+
+const std::string& TimedImageSaver::lastSavedFilename() const noexcept
+{
+  return last_saved_filename_;
 }
 
 }  // namespace vision_tools

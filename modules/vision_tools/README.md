@@ -4,7 +4,7 @@
 
 ## 构建与依赖
 
-需要 C++20、OpenCV 4（core、imgproc、imgcodecs、videoio、calib3d、highgui）、Eigen3、yaml-cpp；Web C++ 通道还需要 nlohmann/json 和 Linux POSIX 共享内存。Ubuntu 可安装 `libopencv-dev libeigen3-dev libyaml-cpp-dev nlohmann-json3-dev`。CMake 用 `find_package` 查找依赖，xmake 示例使用系统头文件路径。
+需要 C++20、OpenCV 4（core、imgproc、imgcodecs、videoio、calib3d、highgui）、Eigen3、yaml-cpp、FFmpeg 开发库；Web C++ 通道还需要 nlohmann/json 和 Linux POSIX 共享内存。Ubuntu 可安装 `libopencv-dev libeigen3-dev libyaml-cpp-dev nlohmann-json3-dev libavformat-dev libavcodec-dev libavutil-dev pkg-config`。CMake 用 `find_package`/pkg-config 查找依赖，xmake 示例使用系统头文件路径。
 
 ```bash
 cmake -S modules/vision_tools -B /tmp/vision_tools-build -DCMAKE_BUILD_TYPE=Release
@@ -18,7 +18,7 @@ ctest --test-dir /tmp/vision_tools-build --output-on-failure
 
 | Target | 接口 | 用途 |
 |---|---|---|
-| `vision_tools_recording` | `recording/recorder.hpp`、`calibration/timed_image_saver.hpp` | 原图 AVI + 同名 TXT 姿态时间戳；定时保存标定图 |
+| `vision_tools_recording` | `recording/recorder.hpp`、`calibration/timed_image_saver.hpp` | 原图 MKV/AVI + 同名 TXT 姿态时间戳；定时保存标定图 |
 | `vision_tools_calibration` | `calibration/high_precision_calibrator.hpp` | 棋盘格内参标定、质量筛选、报告和预览 |
 | `vision_tools_replay` | `replay/frame_timeline.hpp` | 用录像 TXT 的实际采集时刻建立回放时间轴 |
 | `vision_tools_web_ipc` | `web/web_sink.hpp`、`web/web_cmd.hpp` | JPEG、时序、日志和调参命令的 IPC 通道 |
@@ -30,12 +30,13 @@ vision_tools::RecorderConfig config;
 config.enabled = true;
 config.fps = 90;
 config.output_dir = "records";
+config.capture_timestamps = true;
 vision_tools::Recorder recorder(config);
 recorder.record(raw_frame, q_world_barrel, exposure_time);
 recorder.stop();
 ```
 
-`examples/record_synthetic.cpp` 可独立生成 AVI/TXT；`examples/calibrate.cpp` 接受采图目录；`examples/replay_info.cpp` 显示 AVI 的实际时间源及有效帧率。录像 TXT 每行依次是采集秒数、`w x y z`；AVI 容器只写固定 FPS，实时回放应优先使用 TXT，避免采集掉帧时播放加速。`FrameTimeline::loadFrameTimeline(..., TimingSource::Auto)` 自动选择同名 TXT，缺失时回退 AVI FPS。
+`examples/record_synthetic.cpp` 可独立生成 MKV/TXT；`examples/calibrate.cpp` 接受采图目录；`examples/replay_info.cpp` 显示录像的实际时间源及有效帧率。录像 TXT 每行依次是采集秒数、`w x y z`。启用 `capture_timestamps` 时，MKV 的 PTS 保留每帧采集间隔（毫秒精度，最高 1000 FPS），最后一帧持续一个采样周期；不会补重复帧。默认 `capture_timestamps=false` 保留原有固定 FPS AVI。`loadFrameTimeline(..., TimingSource::Auto)` 自动选择同名 TXT，缺失时回退容器 FPS。`Recorder::stats()` 可检查写盘失败、实际写入帧数和写盘队列丢帧数。
 
 ## Web 调试台
 

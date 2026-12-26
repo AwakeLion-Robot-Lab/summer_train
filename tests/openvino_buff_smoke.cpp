@@ -21,7 +21,7 @@ int main(int argc, char** argv)
   try {
     auto config = runtime::buff::loadConfig("config/buff.yaml").detector;
     config.use_model = true;
-    config.model.device = "CPU";
+    config.device = "CPU";
     L2Perception::Buff::Detector detector(config);
     const auto calibration = L1Sensor::loadCameraCalibration(
       YAML::LoadFile("config/camera_config.yaml")["calibration"], "config/camera_config.yaml");
@@ -38,20 +38,17 @@ int main(int argc, char** argv)
       require(!image.empty(), "cannot read sample image");
       const auto red = detector.detect(image);
       require(!red.model_detections.empty(), "red sample must produce model detections");
-      require(!red.icons.empty() && !red.bullseyes.empty(), "model ROI must reach typed geometry");
+      require(!red.icons.empty() && !red.bullseyes.empty(),
+              "Rune points must reach typed geometry");
       bool target = false;
       for (const auto& bullseye : red.bullseyes) target |= !bullseye.active;
-      require(target, "red sample must contain a refined inactive target");
+      require(target, "red sample must contain an inactive target");
       detector.setEnemyColor(L1Sensor::EnemyColor::Blue);
-      require(detector.detect(image).model_detections.empty(), "red frame must be rejected for blue enemy");
-      cv::Mat swapped;
-      cv::cvtColor(image, swapped, cv::COLOR_BGR2RGB);
-      const auto blue = detector.detect(swapped);
-      require(!blue.model_detections.empty(), "channel-swapped sample must be detected as blue");
+      require(detector.detect(image).bullseyes.empty(), "red frame must not create blue targets");
       detector.setEnemyColor(L1Sensor::EnemyColor::Unknown);
       require(detector.detect(image).model_detections.empty(), "unknown enemy must not detect");
       std::cout << "red model=" << red.model_detections.size() << " icons=" << red.icons.size()
-                << " refined=" << red.bullseyes.size() << " blue=" << blue.model_detections.size() << '\n';
+                << " targets=" << red.bullseyes.size() << '\n';
     }
     std::cout << "OpenVINO Buff smoke test passed\n";
     return 0;

@@ -1,4 +1,5 @@
 #include "vision_tools/recording/recorder.hpp"
+#include "timestamped_video_writer.hpp"
 
 #include "vision_tools/log.hpp"
 #include <yaml-cpp/yaml.h>
@@ -92,6 +93,8 @@ RecorderConfig loadRecorderConfig(const std::string& config_path)
   config.fps = readOptional(recorder, "fps", config.fps);
   config.output_dir =
     readOptional(recorder, "output_dir", config.output_dir.string());
+  config.capture_timestamps =
+    readOptional(recorder, "capture_timestamps", config.capture_timestamps);
 
   if (!std::isfinite(config.fps) || config.fps <= 0.0) {
     vision_tools::logWarn(
@@ -123,6 +126,9 @@ public:
         "recorder output directory empty; use default",
         kDefaultOutputDirectory.string());
       config_.output_dir = kDefaultOutputDirectory;
+    }
+    if (config_.capture_timestamps && config_.fps > 1000.0) {
+      throw std::invalid_argument("timestamped MKV supports at most 1000 FPS");
     }
   }
 
@@ -214,9 +220,21 @@ public:
     if (text_writer_.is_open()) {
       text_writer_.flush();
       text_writer_.close();
+      if (!text_writer_) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        failed_ = true;
+        vision_tools::logError("recorder pose text finalize failed");
+      }
     }
     if (video_writer_.isOpened()) {
       video_writer_.release();
+    }
+    try {
+      timestamped_writer_.close();
+    } catch (const std::exception& error) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      failed_ = true;
+      vision_tools::logError("recorder finalize failed", error.what());
     }
 
     if (initialized_ && !summary_logged_) {
@@ -231,6 +249,13 @@ public:
         "queue_dropped", queue_dropped_count_.load(),
         "rejected", rejected_count_.load());
     }
+  }
+
+  RecorderStats stats() const
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {accepted_count_.load(), written_count_.load(),
+            queue_dropped_count_.load(), failed_};
   }
 
 private:
@@ -253,7 +278,7 @@ private:
         }
 
         const auto video_candidate =
-          config_.output_dir / (candidate + ".avi");
+          config_.output_dir / (candidate + (config_.capture_timestamps ? ".mkv" : ".avi"));
         const auto text_candidate =
           config_.output_dir / (candidate + ".txt");
         if (!std::filesystem::exists(video_candidate)
@@ -264,10 +289,11 @@ private:
         }
       }
 
-      const int fourcc = cv::VideoWriter::fourcc('M', 'J', 'P', 'G');
-      if (!video_writer_.open(
+      if (config_.capture_timestamps) {
+        timestamped_writer_.open(video_path_, first_image.size(), config_.fps);
+      } else if (!video_writer_.open(
             video_path_.string(),
-            fourcc,
+            cv::VideoWriter::fourcc('M', 'J', 'P', 'G'),
             config_.fps,
             first_image.size(),
             true)) {
@@ -301,6 +327,11 @@ private:
       }
       if (video_writer_.isOpened()) {
         video_writer_.release();
+      }
+      try {
+        timestamped_writer_.close();
+      } catch (const std::exception& close_error) {
+        vision_tools::logError("recorder cleanup failed", close_error.what());
       }
 
       std::error_code ignored;
@@ -337,7 +368,13 @@ private:
       }
 
       try {
-        video_writer_.write(frame.image);
+        if (config_.capture_timestamps) {
+          timestamped_writer_.write(frame.image,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+              frame.timestamp - first_timestamp_));
+        } else {
+          video_writer_.write(frame.image);
+        }
         const double relative_seconds = std::chrono::duration<double>(
           frame.timestamp - first_timestamp_).count();
         text_writer_
@@ -365,7 +402,7 @@ private:
   }
 
   RecorderConfig config_;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::mutex stop_mutex_;
   std::condition_variable queue_condition_;
   std::deque<FrameData> queue_;
@@ -383,6 +420,7 @@ private:
   std::filesystem::path text_path_;
   std::ofstream text_writer_;
   cv::VideoWriter video_writer_;
+  TimestampedVideoWriter timestamped_writer_;
   std::atomic<std::uint64_t> accepted_count_{0};
   std::atomic<std::uint64_t> written_count_{0};
   std::atomic<std::uint64_t> rate_limited_count_{0};
@@ -408,6 +446,11 @@ bool Recorder::record(
 void Recorder::stop()
 {
   impl_->stop();
+}
+
+RecorderStats Recorder::stats() const
+{
+  return impl_->stats();
 }
 
 }  // namespace vision_tools

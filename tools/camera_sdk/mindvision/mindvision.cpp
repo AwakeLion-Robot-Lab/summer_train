@@ -100,6 +100,21 @@ L1Sensor::CameraStats MindVision::stats() const
   return {captured_frames_.load(), buffer_.droppedCount()};
 }
 
+bool MindVision::setExposureGain(double exposure_ms, double gain)
+{
+  if (handle_ == -1 || !healthy_.load() || !std::isfinite(exposure_ms) || exposure_ms <= 0.0) {
+    return false;
+  }
+  if (CameraSetExposureTime(handle_, exposure_ms * 1e3) != CAMERA_STATUS_SUCCESS) {
+    return false;
+  }
+  exposure_ms_ = exposure_ms;
+  if (std::isfinite(gain) && gain > 0.0) {
+    CameraSetAnalogGainX(handle_, static_cast<float>(gain));
+  }
+  return true;
+}
+
 void MindVision::open()
 {
   if (stop_requested_.load()) {

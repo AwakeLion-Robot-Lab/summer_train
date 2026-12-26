@@ -6,7 +6,7 @@
 int main(int argc, char* argv[])
 {
   if (argc != 2) {
-    std::cerr << "usage: replay_info <video.avi>\n";
+    std::cerr << "usage: replay_info <video.mkv|video.avi>\n";
     return 2;
   }
   cv::VideoCapture video(argv[1]);
@@ -17,7 +17,9 @@ int main(int argc, char* argv[])
   const auto timeline = vision_tools::loadFrameTimeline(
     argv[1], video.get(cv::CAP_PROP_FPS),
     static_cast<int>(video.get(cv::CAP_PROP_FRAME_COUNT)));
-  std::cout << "frames=" << video.get(cv::CAP_PROP_FRAME_COUNT)
+  std::cout << "frames=" << (timeline.hasCaptureTimes()
+                              ? timeline.capture_seconds.size()
+                              : video.get(cv::CAP_PROP_FRAME_COUNT))
             << " effective_fps=" << timeline.fps()
             << " timing=" << (timeline.hasCaptureTimes() ? "capture" : "video")
             << '\n';

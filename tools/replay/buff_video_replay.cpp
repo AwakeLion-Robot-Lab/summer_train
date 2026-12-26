@@ -53,9 +53,10 @@ const std::string kCommandLineKeys =
   "{output o | | 导出标注视频；留空表示不导出}"
   "{overwrite | false | 允许覆盖已存在的导出视频}"
   "{show-original | false | 同步显示未绘制标注的原始视频窗口}"
-  "{playback-mode | realtime | all 逐帧处理；realtime 落后时跳帧追赶源视频时间}"
+  "{playback-mode | all | all 逐帧处理；realtime 落后时跳帧追赶源视频时间}"
+  "{fps | 24 | 播放及导出 FPS；0 表示跟随采集时间轴}"
   "{timing-source | auto | auto 优先读取同名 TXT 采集时间；video 使用 AVI FPS；pose 强制 TXT}"
-  "{sync-playback | true | all 模式检测足够快时按源视频 FPS 控制播放节奏}"
+  "{sync-playback | true | all 模式检测足够快时按播放 FPS 控制节奏}"
   "{headless | false | 不创建窗口，只统计或导出视频}"
   "{@input | | 输入视频路径}";
 //xmake run buff_video_replay --calibration=/home/rm/FosuVision-main/src/ros2_hik_camera-main/config/camera_info.yaml --enemy=red /home/rm/FosuVision-main/src/rm_auto_aim/armor_detector/test/buffVideo.avi
@@ -345,6 +346,7 @@ int main(int argc, char** argv)
     const bool overwrite = cli.get<bool>("overwrite");
     const bool show_original = cli.get<bool>("show-original");
     const bool sync_playback = cli.get<bool>("sync-playback");
+    const double playback_fps = cli.get<double>("fps");
     const PlaybackMode playback_mode =
       parsePlaybackMode(cli.get<std::string>("playback-mode"));
     const vision_tools::TimingSource timing_source =
@@ -352,6 +354,8 @@ int main(int argc, char** argv)
 
     require(!input.empty(), "必须提供输入视频路径");
     require(wait_ms >= 0, "wait 不能为负数");
+    require(std::isfinite(playback_fps) && playback_fps >= 0.0,
+            "fps 必须是非负有限数，0 表示跟随采集时间轴");
     require(start_index >= 0, "start-index 不能为负数");
     require(end_index == 0 || end_index >= start_index,
             "end-index 必须为 0 或不小于 start-index");
@@ -380,9 +384,12 @@ int main(int argc, char** argv)
     require(video.isOpened(), "无法打开视频：" + input.string());
     double video_fps = video.get(cv::CAP_PROP_FPS);
     if (!std::isfinite(video_fps) || video_fps <= 0.0) video_fps = 30.0;
-    const int total_frames = static_cast<int>(video.get(cv::CAP_PROP_FRAME_COUNT));
+    int total_frames = static_cast<int>(video.get(cv::CAP_PROP_FRAME_COUNT));
     const vision_tools::FrameTimeline timeline =
       vision_tools::loadFrameTimeline(input, video_fps, total_frames, timing_source);
+    if (timeline.hasCaptureTimes()) {
+      total_frames = static_cast<int>(timeline.capture_seconds.size());
+    }
     require(timeline.capture_seconds.empty() ||
               start_index < static_cast<int>(timeline.capture_seconds.size()),
             "start-index 超出录制时间戳范围");
@@ -394,7 +401,19 @@ int main(int argc, char** argv)
                        calibration.image_size.width, calibration.image_size.height,
                        video_size.width, video_size.height));
 
-    video.set(cv::CAP_PROP_POS_FRAMES, start_index);
+    const auto seekFrame = [&](int target) {
+      if (input.extension() == ".mkv") {
+        // CAP_PROP_POS_FRAMES is converted to a timestamp using a guessed FPS
+        // by OpenCV's FFmpeg backend. Count actual frames for VFR recordings.
+        require(video.open(input.string()), "无法重新打开视频");
+        for (int index = 0; index < target; ++index) {
+          require(video.grab(), "跳转超出实际视频帧数");
+        }
+      } else {
+        require(video.set(cv::CAP_PROP_POS_FRAMES, target), "无法跳转到指定帧");
+      }
+    };
+    if (start_index > 0) seekFrame(start_index);
     int frame_index = start_index;
     bool paused = !headless && wait_ms == 0;
     bool quit = false;
@@ -405,17 +424,20 @@ int main(int argc, char** argv)
     auto playback_origin = std::chrono::steady_clock::now();
     int playback_origin_frame = start_index;
     const auto playbackDeadline = [&](int index) {
+      const double elapsed = playback_fps > 0.0
+        ? static_cast<double>(index - playback_origin_frame) / playback_fps
+        : timeline.secondsAt(index) - timeline.secondsAt(playback_origin_frame);
       return playback_origin +
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-          std::chrono::duration<double>{
-            timeline.secondsAt(index) - timeline.secondsAt(playback_origin_frame)});
+          std::chrono::duration<double>{elapsed});
     };
 
     std::cout << "input=" << input << "  resolution=" << video_size.width << 'x'
               << video_size.height << "  fps=" << std::fixed << std::setprecision(3)
               << video_fps << "  frames=" << total_frames
               << "  timing=" << (timeline.capture_seconds.empty() ? "video" : "pose")
-              << "  capture_fps=" << timeline.fps() << '\n';
+              << "  capture_fps=" << timeline.fps()
+              << "  playback_fps=" << playback_fps << '\n';
     std::cout << "enemy=" << cli.get<std::string>("enemy")
               << "  calibration=" << calibration_path
               << "  buff_config=" << buff_config_path
@@ -440,9 +462,12 @@ int main(int argc, char** argv)
         const auto now = std::chrono::steady_clock::now();
         const double elapsed_seconds =
           std::chrono::duration<double>(now - playback_origin).count();
-        int target = timeline.frameAt(
-          timeline.secondsAt(playback_origin_frame) +
-          std::max(0.0, elapsed_seconds));
+        int target = playback_fps > 0.0
+          ? static_cast<int>(std::min(
+              static_cast<double>(std::numeric_limits<int>::max()),
+              playback_origin_frame + std::floor(std::max(0.0, elapsed_seconds) * playback_fps)))
+          : timeline.frameAt(timeline.secondsAt(playback_origin_frame) +
+                               std::max(0.0, elapsed_seconds));
         if (total_frames > 0) target = std::min(target, total_frames - 1);
         if (end_index > 0) target = std::min(target, end_index);
         while (frame_index < target) {
@@ -467,7 +492,13 @@ int main(int argc, char** argv)
       }
       cv::Mat frame;
       const auto decode_begin = std::chrono::steady_clock::now();
-      if (!video.read(frame) || frame.empty()) break;
+      if (!video.read(frame) || frame.empty()) {
+        require(!timeline.hasCaptureTimes() || frame_index == total_frames,
+                "视频实际帧数少于 TXT 行数");
+        break;
+      }
+      require(!timeline.hasCaptureTimes() || frame_index < total_frames,
+              "视频实际帧数多于 TXT 行数");
       statistics.decode_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - decode_begin).count();
 
@@ -524,7 +555,8 @@ int main(int argc, char** argv)
 
       if (!output.empty()) {
         if (!writer.isOpened()) {
-          require(writer.open(output.string(), outputFourcc(output), timeline.fps(),
+          require(writer.open(output.string(), outputFourcc(output),
+                              playback_fps > 0.0 ? playback_fps : timeline.fps(),
                               canvas.size(), true),
                   "无法创建导出视频：" + output.string());
         }
@@ -536,6 +568,9 @@ int main(int argc, char** argv)
       }
 
       if (headless) {
+        if (playback_mode == PlaybackMode::All && sync_playback) {
+          std::this_thread::sleep_until(playbackDeadline(frame_index + 1));
+        }
         if (statistics.processed % 500 == 0) {
           std::cout << "processed=" << statistics.processed
                     << " frame=" << frame_index << '\n';
@@ -598,7 +633,7 @@ int main(int argc, char** argv)
             ? end_index
             : (total_frames > 0 ? total_frames - 1 : target);
           target = std::clamp(target, start_index, std::max(start_index, upper));
-          video.set(cv::CAP_PROP_POS_FRAMES, target);
+          seekFrame(target);
           runtime.reset();
           frame_index = target;
           paused = true;

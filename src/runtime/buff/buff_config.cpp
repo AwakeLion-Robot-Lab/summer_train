@@ -5,6 +5,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <cmath>
+#include <filesystem>
 #include <numbers>
 #include <stdexcept>
 
@@ -50,22 +51,28 @@ Config loadConfig(const std::string& path)
   config.detector.use_model = method == "model";
   const auto inference = detector ? detector["inference"] : YAML::Node{};
   if (inference) {
-    std::string path = config.detector.model.model_path.string();
-    read(inference, "model_path", path);
-    config.detector.model.model_path = path;
-    read(inference, "device", config.detector.model.device);
-    std::string color = "rgb";
-    read(inference, "model_color_order", color);
-    if (color != "rgb" && color != "bgr") {
-      throw std::invalid_argument("buff model_color_order must be rgb or bgr");
-    }
-    config.detector.model.model_color_order = color == "rgb"
-      ? L2Perception::ModelColorOrder::Rgb : L2Perception::ModelColorOrder::Bgr;
-    read(inference, "confidence_threshold", config.detector.decoder.confidence_threshold);
-    read(inference, "nms_iou_threshold", config.detector.decoder.nms_iou_threshold);
+    std::string model_path;
+    read(inference, "model_path", model_path);
+    config.detector.model_path = model_path;
+    read(inference, "device", config.detector.device);
+    read(inference, "confidence_threshold", config.detector.confidence_threshold);
   }
-  // 提前验证阈值，让配置错误在启动时暴露。
-  (void)L2Perception::Buff::Decoder{config.detector.decoder};
+  if (config.detector.use_model) {
+    if (config.detector.model_path.empty()) {
+      throw std::invalid_argument("buff inference.model_path is required");
+    }
+    if (!std::isfinite(config.detector.confidence_threshold) ||
+        config.detector.confidence_threshold <= 0.0F ||
+        config.detector.confidence_threshold > 1.0F) {
+      throw std::invalid_argument("buff confidence_threshold must be in (0,1]");
+    }
+#ifdef NEWVISION_NNDEPLOYMENT_ROOT
+    if (config.detector.model_path.is_relative()) {
+      config.detector.model_path =
+        std::filesystem::path{NEWVISION_NNDEPLOYMENT_ROOT} / config.detector.model_path;
+    }
+#endif
+  }
   read(detector, "min_distance_m", config.detector.min_distance);
   read(detector, "max_distance_m", config.detector.max_distance);
   read(detector, "max_perspective_deg", config.detector.max_perspective_deg);

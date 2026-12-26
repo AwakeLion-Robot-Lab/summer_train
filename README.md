@@ -15,3 +15,13 @@ Buff 学习手册和界面预览分别见 [`docs/bufflearn.md`](docs/bufflearn.m
 | Web 调试 | `.venv/bin/python web.py`；说明见 [`docs/web_debug.md`](docs/web_debug.md) |
 
 `build/`、`logs/`、`records/`、`tmp/` 是本地生成数据；现有内容没有随目录整理移动或删除。
+
+打符使用 [NNdeployment](https://github.com/SZURPVision/26_NNDeployment_Lib_and_Detection_Models) 的 `RuneModel`。本地仓库位于 `/home/rm/26_NNDeployment_Lib_and_Detection_Models` 时，先执行：
+
+```sh
+xmake f --use_openvino=y --nn_deployment_root=/home/rm/26_NNDeployment_Lib_and_Detection_Models
+xmake build buff_video_replay
+xmake build openvino_buff_smoke
+```
+
+`config/buff.yaml` 中的 Rune 模型路径相对于 `nn_deployment_root`；构建时未指定该路径而运行模型打符会明确报错。模型结果与图像时间戳绑定，因此实车固定使用同步推理。模型四点按靶面突出边缘中心输入现有打符 PnP；传统轮廓精修成功且与网络点一致时覆盖网络四点，否则保留网络结果。

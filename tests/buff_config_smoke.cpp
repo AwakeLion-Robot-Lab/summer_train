@@ -7,10 +7,9 @@ int main()
 {
   const auto config = runtime::buff::loadConfig("config/buff.yaml");
   if (!config.detector.use_model ||
-      config.detector.model.model_path != "model/buff_model/buff.onnx" ||
-      config.detector.model.model_color_order != L2Perception::ModelColorOrder::Rgb ||
-      std::abs(config.detector.decoder.confidence_threshold - 0.5F) > 1e-6 ||
-      std::abs(config.detector.decoder.nms_iou_threshold - 0.45F) > 1e-6) {
+      config.detector.model_path.filename() != "Rune-v8n-fp16-20260624-D14367-B16.xml" ||
+      config.detector.device != "CPU" ||
+      std::abs(config.detector.confidence_threshold - 0.5F) > 1e-6) {
     std::cerr << "Buff model config smoke test failed\n";
     return 1;
   }

@@ -2,12 +2,12 @@
 
 > 本文按当前工作区代码整理，目标是回答三件事：Buff 代码在哪里、每一帧怎样从图像走到控制命令、学习和调试时应该先看什么。
 >
-> 更新：运行时已接入 `model/buff_model/buff.onnx`。当前默认采用网络找靶面和判状态、传统方法提取中心 R 与 PnP 十字端点；`detector.method: traditional` 可恢复本手册下述传统检测路径。模型配置和几何适配说明见 [buff.md](buff.md)。下文跟踪、规划说明仍适用。
+> 更新：运行时已接入 NNdeployment 的 RuneModel。当前默认采用网络给出靶面四点、中心 R 和激活状态，传统方法校验敌方颜色并尝试精修几何；`detector.method: traditional` 可恢复本手册下述传统检测路径。模型配置和几何适配说明见 [buff.md](buff.md)。下文跟踪、规划说明仍适用。
 
 ## 1. 先记住这 8 个结论
 
 1. Buff 是一条与装甲板自瞄分离的 L1～L6 链路：
-   `图像/姿态 → 传统视觉检测 → PnP 初始化 → 像素域 EKF → 转速拟合 → 命中时刻预测 → 弹道 → 开火节拍 → 安全控制`。
+   `图像/姿态 → RuneModel 与颜色校验 → PnP 初始化 → 像素域 EKF → 转速拟合 → 命中时刻预测 → 弹道 → 开火节拍 → 安全控制`。
 2. 当前 `SmallBuff` 和 `BigBuff` 只负责把运行时路由到 Buff；两种模式进入的是同一个 `runtime::buff::Runtime`，没有独立参数，也没有把模式传给估计器。匀速或正弦变速由数据拟合结果决定。
 3. L2 检测输出两类二维特征：中心图标 `Icon` 和靶面 `Bullseye`。`Bullseye::corners` 是十字四臂端点，不是矩形四角。
 4. `Bullseye::active` 的名字很容易读反：代码用 `!active` 表示“未激活、可选作目标的叶片”。初始化、续命和规划都依赖这种 `!active` 观测。
@@ -29,10 +29,11 @@
 
 ```mermaid
 flowchart LR
-    A[相机 BGR 图像] --> B[L2 敌方颜色差分]
-    B --> C[轮廓与形状筛选]
-    C --> D[Icon + Bullseye]
-    S[RobotState<br/>敌方颜色/模式/弹速] --> B
+    A[相机 BGR 图像] --> B[L2 RuneModel]
+    A --> C[敌方颜色差分与可选轮廓精修]
+    B --> D[Icon + Bullseye]
+    C --> D
+    S[RobotState<br/>敌方颜色/模式/弹速] --> C
     P[图像时刻云台姿态] --> T[L1 坐标变换]
     T --> E[L3 PnP 初始化或 EKF 跟踪]
     D --> E
@@ -74,7 +75,7 @@ flowchart LR
 | L1 | `include/l1_sensor/serial/robot_state.hpp` | `EnemyColor`、`SmallBuff/BigBuff`、实时弹速 | 生效 |
 | L1 | `src/l1_sensor/serial/serial_protocol.cpp` | 串口模式值：2→小符，3→大符 | 生效 |
 | L2 | `include/l2_perception/buff/types.hpp` | `Icon`、`Bullseye`、`Detections` | 生效 |
-| L2 | `src/l2_perception/buff/buff_detector.cpp` | 颜色差分、轮廓、骨架、四臂极坐标特征 | 生效，核心入口 |
+| L2 | `src/l2_perception/buff/buff_detector.cpp` | RuneModel 接入、颜色校验、传统轮廓与几何精修 | 生效，核心入口 |
 | L3 | `src/l3_estimation/buff/pnp_solver.cpp` | 5 点 PnP，恢复符中心与符面姿态 | 生效 |
 | L3 | `include/l3_estimation/buff/types.hpp` | 几何常量、状态、配置、调试关联点 | 生效 |
 | L3 | `src/l3_estimation/buff/target_estimator.cpp` | 初始化、投影、Jacobian、匈牙利关联、EKF、模型选择 | 生效，算法核心 |
@@ -94,16 +95,14 @@ flowchart LR
 
 | 文件/字段 | 现状 |
 |---|---|
-| `model/buff_model/buff.onnx/.xml/.bin` | 默认启用 ONNX，模型路径由 buff.yaml 指定 |
-| `include/l2_perception/buff/buff_decoder.hpp` | 模型解码接口 |
-| `src/l2_perception/buff/buff_decoder.cpp` | 四类/四点解码、颜色筛选、NMS 和原图坐标还原 |
+| `config/buff.yaml` 的 `detector.inference.model_path` | 指向 NNdeployment 仓库的 Rune OpenVINO XML 模型 |
+| `include/l2_perception/buff/buff_decoder.hpp`、`src/l2_perception/buff/buff_decoder.cpp` | 旧版 buff.onnx 解码器，当前模型打符路径不调用 |
 | `Config::plot` / `debug.plot` | YAML 能读取，但 Buff 运行时没有发送或落盘逻辑 |
 | `L6Telemetry::Buff::csvHeader()/toCsv()` | CSV 序列化函数存在，但主循环没有调用 |
 | `State::aimpoints()` | 已实现，但当前 Planner 自己计算攻击点，没有调用它 |
 | `TargetEstimator::converge()` | 恒返回 `true`，当前也没有调用；真正预热门限在 Planner 内 |
 
-模型 XML 自带的元数据为：YOLOv8n pose、输入 `1×3×640×640`、4 个类别
-`BR/BW/RR/RW`、每个目标 4 个二维关键点、输出 `1×16×8400`。B/R 前缀表示蓝/红，R/W 后缀对应待打/已激活；待打靶的关键点不是现有 PnP 的十字外端点，需要 ROI 几何精修。模型元数据声明 AGPL-3.0。
+当前 Rune OpenVINO 模型输出 `1×18×6300`，类别 0/1/2 分别表示待打、小符已激活、大符已激活；每个目标提供靶面四点及中心 R。颜色由传统差分校验，靶面四点可直接送入 PnP，传统精修与网络点一致时才采用。
 
 ## 4. 坐标系与角度约定
 
@@ -877,9 +876,9 @@ sine cost, sine a, sine omega, sine phase, selected model
 
 这些不是都等于 bug，但阅读、调参与后续开发时必须知道。
 
-1. **当前硬件配置强制 `auto_aim`。** 不先清除或改写 `force_work_mode`，下位机的小符/大符模式不会进入 Buff 分支；Talos 会自动清除该覆盖。
+1. **当前硬件配置强制 `small_buff`。** 不先清除或改写 `force_work_mode`，下位机的模式不会覆盖该分支；Talos 会自动清除该覆盖。
 2. **大小符模式没有显式参与算法。** 两个模式完全共享参数和模型选择；如果比赛规则要求小符强制匀速、大符强制正弦，需要新增明确策略。
-3. **神经网络模型没有接线。** 不要修改 `buff_model` 后期待检测结果变化；当前应调 `buff_detector.cpp` 和 `config/buff.yaml`。
+3. **模型打符依赖 NNdeployment。** 构建时需要指定 `nn_deployment_root`，模型路径、设备和置信度在 `config/buff.yaml` 中设置。
 4. **`active` 命名与攻击语义相反。** 攻击与模型续命使用 `!active`。
 5. **初始化只接受 1～2 个未激活靶面。** 同时检测到 3 个以上 `!active` 会直接初始化失败。
 6. **Jacobian 忽略畸变导数。** 投影用畸变，线性化不用；画面边缘可能更难关联。
@@ -890,14 +889,14 @@ sine cost, sine a, sine omega, sine phase, selected model
 11. **调度器不是命中窗口检测器。** 它只是固定 400/200 ms 周期，不检查云台误差、热量或裁判系统状态；`RobotState.heat` 当前也不参与 Buff L5。
 12. **C++ 控制默认值与当前 YAML 安全值相反。** 删除 `control.shoot_enable: false` 会恢复 Controller 的 `true` 默认值。
 13. **`debug.plot` 尚未生效。** 打开它不会自动产生 Buff 曲线。
-14. **现有自动测试偏底层。** 尚无固定图片的 Detector 回归、PnP 合成几何测试、EKF 关联测试、正弦拟合测试和端到端计划 golden test。
+14. **现有自动测试偏底层。** 已有单帧模型冒烟测试；尚无 PnP 合成几何、EKF 关联、正弦拟合和端到端计划 golden test。
 
 ## 16. 调试时的快速定位表
 
 | 现象 | 首先检查 |
 |---|---|
-| 完全没有检测 | 敌方颜色、BGR 通道、曝光、三组颜色阈值 |
-| 有红绿靶面但没有黄图标 | `iconScore()` 的骨架连通、分叉数、下半区端点、孔洞 |
+| 完全没有检测 | Rune 模型是否加载、敌方颜色、曝光、颜色差分阈值 |
+| 有靶面但没有中心 R | 网络 R 是否越界、传统图标是否被颜色阈值滤掉 |
 | 检测都有但一直不能初始化 | `!active` 数量是否 1～2、5 点重投影、标定分辨率、端点排序 |
 | 相机不动时预测点整体偏 | 内参、畸变、PnP 物理尺寸 |
 | 云台一动预测点整体飞走 | `T_barrel_camera`、`R_imu_barrel`、图像时刻姿态对齐 |
@@ -912,6 +911,6 @@ sine cost, sine a, sine omega, sine phase, selected model
 
 读完代码后，应该能用下面一句话复述当前算法：
 
-> 从 BGR 图像里提取敌方颜色轮廓，用中心图标和一个未激活十字靶面的 5 点几何做 PnP 建立整符三维模型；之后把中心图标和五叶片中心投到像素平面，通过马氏距离、匈牙利关联和 EKF 持续估计符中心、相位、角速度与面朝向；再用最近 6 秒连续相位在线选择匀速或正弦速度模型，将图像延迟、击发延迟和数值弹道飞行时间共同外推到命中时刻，瞄准最近仍确认未激活的叶片，并经过固定射击节拍、弹速信任和多层安全开关后才允许输出 shoot。
+> 从 BGR 图像获取 RuneModel 的靶面四点、中心 R 和激活状态，再用敌方颜色差分校验；用中心 R 和一个未激活靶面的 5 点几何做 PnP 建立整符三维模型；之后把中心 R 和五叶片中心投到像素平面，通过马氏距离、匈牙利关联和 EKF 持续估计符中心、相位、角速度与面朝向；再用最近 6 秒连续相位在线选择匀速或正弦速度模型，将图像延迟、击发延迟和数值弹道飞行时间共同外推到命中时刻，瞄准最近仍确认未激活的叶片，并经过固定射击节拍、弹速信任和多层安全开关后才允许输出 shoot。
 
 理解这句话后，再进入 `target_estimator.cpp`，每个函数都会有明确的位置，而不再是一堆孤立的矩阵和阈值。

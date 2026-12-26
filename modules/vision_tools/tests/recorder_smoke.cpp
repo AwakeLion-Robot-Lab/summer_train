@@ -15,6 +15,10 @@
 #include <opencv2/core.hpp>
 #include <opencv2/videoio.hpp>
 
+extern "C" {
+#include <libavformat/avformat.h>
+}
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -234,6 +238,79 @@ int main()
   if (!close(records[2].quaternion.w(), std::sqrt(0.5), 1e-6)
       || !close(records[2].quaternion.z(), std::sqrt(0.5), 1e-6)) {
     return fail(19, "Recorded quaternion component order mismatch");
+  }
+
+  // Deliberately sparse, nonuniform captures must retain their actual times
+  // in the container, as well as their original frame/pose correspondence.
+  config.output_dir = temporary_directory.path() / "timestamped";
+  config.fps = 90.0;
+  config.capture_timestamps = true;
+  const std::vector<int> capture_ms{0, 20, 53, 453, 510};
+  {
+    vision_tools::Recorder recorder(config);
+    for (std::size_t i = 0; i < capture_ms.size(); ++i) {
+      const cv::Mat image(24, 32, CV_8UC3, cv::Scalar::all(30 + i * 30));
+      const Eigen::Quaterniond pose{
+        Eigen::AngleAxisd(0.1 * i, Eigen::Vector3d::UnitZ())};
+      if (!recorder.record(image, pose, start + std::chrono::milliseconds(capture_ms[i]))) {
+        return fail(21, "Timestamped recorder rejected a capture");
+      }
+    }
+    recorder.stop();
+    recorder.stop();
+    const auto stats = recorder.stats();
+    if (stats.failed || stats.written != capture_ms.size()) {
+      return fail(22, "Timestamped recorder did not finish writing");
+    }
+  }
+  const auto mkvs = filesWithExtension(config.output_dir, ".mkv");
+  const auto texts = filesWithExtension(config.output_dir, ".txt");
+  if (mkvs.size() != 1 || texts.size() != 1) {
+    return fail(23, "Timestamped recorder did not create one MKV/TXT pair");
+  }
+  const auto timestamped_poses = readPoseRecords(texts.front());
+  if (timestamped_poses.size() != capture_ms.size()) {
+    return fail(24, "Timestamped pose row count mismatch");
+  }
+  cv::VideoCapture timestamped_video(mkvs.front());
+  for (std::size_t i = 0; i < capture_ms.size(); ++i) {
+    if (!timestamped_video.read(decoded) ||
+        !close(cv::mean(decoded)[0], 30 + i * 30, 3.0) ||
+        !close(timestamped_poses[i].time_seconds, capture_ms[i] / 1000.0) ||
+        !close(timestamped_poses[i].quaternion.z(), std::sin(0.05 * i))) {
+      return fail(25, "Timestamped video image and pose correspondence mismatch");
+    }
+  }
+  if (timestamped_video.read(decoded)) return fail(26, "MKV duplicated source images");
+
+  AVFormatContext* input = nullptr;
+  if (avformat_open_input(&input, mkvs.front().c_str(), nullptr, nullptr) < 0) {
+    return fail(27, "Cannot inspect MKV packet timestamps");
+  }
+  AVPacket* packet = av_packet_alloc();
+  std::size_t packet_index = 0;
+  bool timestamps_match = packet != nullptr;
+  while (packet && av_read_frame(input, packet) >= 0) {
+    const double seconds = packet->pts * av_q2d(input->streams[packet->stream_index]->time_base);
+    if (packet_index >= capture_ms.size() ||
+        !close(seconds, capture_ms[packet_index] / 1000.0, 0.001)) {
+      timestamps_match = false;
+    }
+    ++packet_index;
+    av_packet_unref(packet);
+  }
+  av_packet_free(&packet);
+  avformat_close_input(&input);
+  if (!timestamps_match || packet_index != capture_ms.size()) {
+    return fail(28, "MKV lost nonuniform capture timestamps");
+  }
+
+  // A failed output path must be observable by the capture tool.
+  config.output_dir = config_path;  // This is an existing regular file.
+  vision_tools::Recorder failed_recorder(config);
+  if (failed_recorder.record(frame_a, Eigen::Quaterniond::Identity(), start) ||
+      !failed_recorder.stats().failed) {
+    return fail(29, "Recorder output failure was not reported");
   }
 
   std::cout << "Recorder smoke test passed\n";

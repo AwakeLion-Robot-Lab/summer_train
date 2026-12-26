@@ -3,6 +3,7 @@
 #include <Eigen/Geometry>
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -15,6 +16,15 @@ struct RecorderConfig {
   bool enabled = false;
   double fps = 30.0;
   std::filesystem::path output_dir = "records";
+  // MKV/MJPEG with capture PTS; false keeps the legacy fixed-FPS AVI format.
+  bool capture_timestamps = false;
+};
+
+struct RecorderStats {
+  std::uint64_t accepted = 0;
+  std::uint64_t written = 0;
+  std::uint64_t queue_dropped = 0;
+  bool failed = false;
 };
 
 // 从 YAML 顶层的 recorder 节点读取配置；节点或字段缺失时保留默认值。
@@ -38,6 +48,8 @@ public:
 
   // 停止接收新样本，排空队列并关闭输出文件；可以重复调用。
   void stop();
+
+  RecorderStats stats() const;
 
 private:
   class Impl;

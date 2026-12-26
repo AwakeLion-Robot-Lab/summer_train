@@ -12,6 +12,10 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef NEWVISION_HAS_NNDEPLOYMENT_RUNE
+#include "network_deployment_interface.hpp"
+#endif
+
 namespace L2Perception::Buff {
 namespace {
 
@@ -396,8 +400,7 @@ void findContours(
   icons = std::move(filtered_icons);
 }
 
-// 网络只负责选 ROI/颜色/激活状态。该模型的 R 类关键点落在内圈，不能
-// 当作半径 0.15 m 的十字臂端点交给 PnP；在 ROI 内沿用传统端点提取。
+// 网络四点可直接作为 PnP 初值；在 ROI 内提取更精确的传统端点，成功才覆盖。
 std::optional<Bullseye> refineModelDetection(
   const cv::Mat& image, const cv::Mat& binary, const ModelDetection& detection,
   const DetectorConfig& config)
@@ -442,33 +445,122 @@ std::optional<Bullseye> refineModelDetection(
   return bullseye;
 }
 
+#ifdef NEWVISION_HAS_NNDEPLOYMENT_RUNE
+std::optional<ModelDetection> convertRuneDetection(
+  const NetRuneResult& result, const cv::Size& image_size)
+{
+  if (result.class_id < 0 || result.class_id > 2 || result.points.size() != 5 ||
+      !std::isfinite(result.score) || result.score < 0.0 || result.score > 1.0) {
+    return std::nullopt;
+  }
+  const cv::Rect2f image_rect{0.0F, 0.0F,
+    static_cast<float>(image_size.width), static_cast<float>(image_size.height)};
+  for (const auto& point : result.points) {
+    if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+        !image_rect.contains(cv::Point2f{point})) return std::nullopt;
+  }
+
+  ModelDetection detection;
+  // 上游顺序是 top, left, R, right, bottom；四点是靶面突出边缘中心。
+  detection.keypoints = {
+    cv::Point2f{result.points[0]}, cv::Point2f{result.points[1]},
+    cv::Point2f{result.points[4]}, cv::Point2f{result.points[3]}};
+  std::vector<cv::Point2f> corners(
+    detection.keypoints.begin(), detection.keypoints.end());
+  detection.box = cv::Rect2f{cv::boundingRect(corners)} & image_rect;
+  if (detection.box.width < 2.0F || detection.box.height < 2.0F) return std::nullopt;
+
+  // 对角线交点是透视下的靶面中心，不能取四角点平均值。
+  const auto a = detection.keypoints[0];
+  const auto u = detection.keypoints[2] - a;
+  const auto b = detection.keypoints[1];
+  const auto v = detection.keypoints[3] - b;
+  const auto cross = [](cv::Point2f x, cv::Point2f y) {
+    return x.x * y.y - x.y * y.x;
+  };
+  const float denominator = cross(u, v);
+  if (std::abs(denominator) < 1e-3F) return std::nullopt;
+  const float t = cross(b - a, v) / denominator;
+  const float s = cross(b - a, u) / denominator;
+  if (!(t > 0.0F && t < 1.0F && s > 0.0F && s < 1.0F)) return std::nullopt;
+  detection.center = a + t * u;
+  if (!detection.box.contains(detection.center)) return std::nullopt;
+  detection.confidence = static_cast<float>(result.score);
+  detection.class_id = result.class_id;
+  detection.active = result.class_id != 0;
+  return detection;
+}
+
+bool hasEnemyColor(const cv::Mat& binary, const ModelDetection& detection)
+{
+  const cv::Rect roi = cv::Rect(detection.box) &
+    cv::Rect{0, 0, binary.cols, binary.rows};
+  if (roi.width < 2 || roi.height < 2) return false;
+  cv::Mat polygon_mask = cv::Mat::zeros(roi.size(), CV_8U);
+  std::vector<cv::Point> polygon;
+  for (const auto& point : detection.keypoints) {
+    polygon.emplace_back(cv::Point{point - cv::Point2f{roi.tl()}});
+  }
+  cv::fillConvexPoly(polygon_mask, polygon, cv::Scalar{255});
+  const int area = cv::countNonZero(polygon_mask);
+  cv::bitwise_and(polygon_mask, binary(roi), polygon_mask);
+  return cv::countNonZero(polygon_mask) >= std::max(4, area / 50);
+}
+
+bool refinementMatchesNetwork(const Bullseye& refined,
+                              const ModelDetection& detection)
+{
+  const float max_shift = std::max(
+    8.0F, 0.2F * std::max(detection.box.width, detection.box.height));
+  std::array<bool, 4> used{};
+  for (const auto& point : refined.corners) {
+    std::size_t nearest = used.size();
+    float distance = max_shift;
+    for (std::size_t index = 0; index < detection.keypoints.size(); ++index) {
+      const float candidate = cv::norm(point - detection.keypoints[index]);
+      if (!used[index] && candidate <= distance) {
+        nearest = index;
+        distance = candidate;
+      }
+    }
+    if (nearest == used.size()) return false;
+    used[nearest] = true;
+  }
+  return true;
+}
+#endif
+
 }  // namespace
 
 Detector::Detector() : Detector(DetectorConfig{}) {}
 
 Detector::Detector(DetectorConfig config)
-  : config_(std::move(config)), decoder_(config_.decoder)
+  : config_(std::move(config))
 {
   if (!config_.use_model) return;
-  backend_ = makeInferenceBackend(InferenceBackendKind::OpenVino);
+#ifdef NEWVISION_HAS_NNDEPLOYMENT_RUNE
   try {
-    backend_->load(config_.model);
+    rune_model_ = std::make_unique<RuneModel>(
+      config_.model_path.string(), "sync", "openvino", config_.device,
+      config_.confidence_threshold, "auto");
   } catch (const std::exception& error) {
-    if (config_.model.device == "CPU") throw;
-    L6Telemetry::logWarn("buff model failed on", config_.model.device,
+    if (config_.device == "CPU") throw;
+    L6Telemetry::logWarn("buff model failed on", config_.device,
                          error.what(), "; falling back to CPU");
-    config_.model.device = "CPU";
-    backend_ = makeInferenceBackend(InferenceBackendKind::OpenVino);
-    backend_->load(config_.model);
+    config_.device = "CPU";
+    rune_model_ = std::make_unique<RuneModel>(
+      config_.model_path.string(), "sync", "openvino", config_.device,
+      config_.confidence_threshold, "auto");
   }
-  const auto outputs = probeOutputSpecs(*backend_);
-  if (outputs.size() != 1 || outputs[0].shape.size() != 3 ||
-      outputs[0].shape[0] != 1 || outputs[0].shape[1] != 16 || outputs[0].shape[2] == 0) {
-    throw std::runtime_error("buff model requires [1,16,N] output (YOLOv8 pose BR/BW/RR/RW)");
-  }
-  L6Telemetry::logInfo("buff model loaded openvino", config_.model.model_path.string(),
-                       config_.model.device, "layout yolov8_pose_16; traditional R/endpoint refinement");
+  L6Telemetry::logInfo("buff RuneModel loaded openvino", config_.model_path.string(),
+                       config_.device, "sync; traditional color/endpoint refinement");
+#else
+  throw std::runtime_error(
+    "buff RuneModel requires xmake f --use_openvino=y --nn_deployment_root=<repository>");
+#endif
 }
+
+Detector::~Detector() = default;
 
 void Detector::setCalibration(const L1Sensor::CameraCalibration& calibration)
 {
@@ -486,23 +578,56 @@ Detections Detector::detect(const cv::Mat& image) const
   std::vector<std::vector<cv::Point>> icons;
   std::vector<std::vector<cv::Point>> bullseyes;
   findContours(config_, binary, icons, bullseyes, calibration_.camera_matrix);
+#ifdef NEWVISION_HAS_NNDEPLOYMENT_RUNE
+  struct ModelIcon { cv::Point2f center; cv::Point2f target_center; double score; };
+  std::vector<ModelIcon> model_icons;
+#endif
 
   if (config_.use_model && color_ != L1Sensor::EnemyColor::Unknown) {
+#ifdef NEWVISION_HAS_NNDEPLOYMENT_RUNE
     try {
-      const auto input = ImagePreprocessor::run(
-        image, backend_->inputSpec(),
-        {.padding_color = cv::Scalar{114, 114, 114}, .alignment = LetterboxAlignment::Centered});
-      const auto output = backend_->infer(input.input);
-      result.model_detections = decoder_.decode(output, input.transform, color_);
-      for (const auto& detection : result.model_detections) {
-        if (auto refined = refineModelDetection(image, binary, detection, config_)) {
-          result.bullseyes.push_back(*refined);
+      // 只缩小模型看到的整帧；传统检测、标定和后续几何仍使用原图。
+      constexpr double kRuneViewScale = 0.75;
+      const cv::Size view_size{
+        std::max(1, cvRound(image.cols * kRuneViewScale)),
+        std::max(1, cvRound(image.rows * kRuneViewScale))};
+      const cv::Rect view_rect{
+        (image.cols - view_size.width) / 2,
+        (image.rows - view_size.height) / 2,
+        view_size.width, view_size.height};
+      cv::Mat model_image(image.size(), image.type(), cv::Scalar{124, 124, 124});
+      cv::Mat view = model_image(view_rect);
+      cv::resize(image, view, view_size, 0.0, 0.0, cv::INTER_LINEAR);
+      auto rune_results = rune_model_->netProcess(model_image);
+      const double scale_x = static_cast<double>(view_size.width) / image.cols;
+      const double scale_y = static_cast<double>(view_size.height) / image.rows;
+      const auto to_source = [&](cv::Point2d point) {
+        return cv::Point2d{
+          (point.x - view_rect.x) / scale_x,
+          (point.y - view_rect.y) / scale_y};
+      };
+      for (auto& rune : rune_results) {
+        for (auto& point : rune.points) point = to_source(point);
+        rune.point_R = to_source(rune.point_R);
+        const auto detection = convertRuneDetection(rune, image.size());
+        if (!detection || !hasEnemyColor(binary, *detection)) continue;
+        result.model_detections.push_back(*detection);
+        Bullseye target;
+        target.center = detection->center;
+        target.corners = detection->keypoints;
+        target.active = detection->active;
+        target.score = detection->confidence;
+        if (auto refined = refineModelDetection(image, binary, *detection, config_)) {
+          if (refinementMatchesNetwork(*refined, *detection)) target = *refined;
         }
+        result.bullseyes.push_back(target);
+        model_icons.push_back({cv::Point2f{rune.point_R}, target.center, rune.score});
       }
     } catch (const std::exception& error) {
       L6Telemetry::logError("buff inference failed", error.what());
       return {}; // 失败帧不伪装成传统检测成功，由上层进入保持状态。
     }
+#endif
   }
 
   if (!config_.use_model) for (const auto& bullseye : bullseyes) {
@@ -557,6 +682,31 @@ Detections Detector::detect(const cv::Mat& image) const
     const auto rectangle = cv::minAreaRect(icon);
     result.icons.push_back({rectangle.center, score});
   }
+#ifdef NEWVISION_HAS_NNDEPLOYMENT_RUNE
+  // 模型打符只向跟踪器提交与有效叶片对应的一个 R 点。
+  if (config_.use_model) {
+    const auto traditional_icons = std::move(result.icons);
+    result.icons.clear();
+    if (model_icons.empty()) return result;
+    const auto best = std::max_element(
+      model_icons.begin(), model_icons.end(),
+      [](const auto& left, const auto& right) { return left.score < right.score; });
+    const auto nearest = std::min_element(
+      traditional_icons.begin(), traditional_icons.end(),
+      [&](const auto& left, const auto& right) {
+        return cv::norm(left.center - best->center) <
+               cv::norm(right.center - best->center);
+      });
+    const double max_distance = std::max(
+      8.0, 0.15 * cv::norm(best->target_center - best->center));
+    if (nearest != traditional_icons.end() &&
+        cv::norm(nearest->center - best->center) <= max_distance) {
+      result.icons.push_back(*nearest);
+    } else {
+      result.icons.push_back({best->center, best->score});
+    }
+  }
+#endif
   return result;
 }
 

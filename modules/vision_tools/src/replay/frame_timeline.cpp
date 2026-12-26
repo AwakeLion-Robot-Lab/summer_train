@@ -95,7 +95,9 @@ FrameTimeline loadFrameTimeline(const std::filesystem::path& input,
   if (timeline.capture_seconds.empty()) {
     throw std::runtime_error("pose file is empty: " + pose_path.string());
   }
-  if (total_frames > 0 &&
+  // OpenCV estimates Matroska frame counts from duration * guessed FPS.
+  // Nonuniform capture PTS make that estimate unsuitable for validation.
+  if (input.extension() != ".mkv" && total_frames > 0 &&
       timeline.capture_seconds.size() != static_cast<std::size_t>(total_frames)) {
     throw std::runtime_error("video and pose frame counts differ: " + pose_path.string());
   }

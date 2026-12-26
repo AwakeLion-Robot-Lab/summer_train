@@ -161,6 +161,17 @@ int main()
     return fail(14, "Second session failed to save its first image");
   }
 
+  // Manual shutter saveNow() bypasses the FPS interval gate.
+  if (!second_saver.saveNow(frame_c, start + 10ms)
+      || second_saver.savedCount() != 2
+      || second_saver.lastSavedFilename() != "000002.png") {
+    return fail(15, "Manual saveNow() failed");
+  }
+  second_saver.setFps(5.0);
+  if (std::abs(second_saver.fps() - 5.0) > 1e-9) {
+    return fail(16, "setFps() did not update rate");
+  }
+
   std::cout << "Timed image saver smoke test passed\n";
   return 0;
 }

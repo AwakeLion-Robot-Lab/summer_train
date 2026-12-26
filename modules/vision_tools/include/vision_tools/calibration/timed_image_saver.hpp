@@ -25,11 +25,25 @@ public:
     const cv::Mat& image,
     std::chrono::steady_clock::time_point timestamp);
 
+  // 手动拍照：忽略帧率间隔限制，立即将当前原始帧无损写入 PNG。
+  bool saveNow(
+    const cv::Mat& image,
+    std::chrono::steady_clock::time_point timestamp);
+
+  // 运行时更新自动采图帧率（Hz）。
+  void setFps(double fps);
+  [[nodiscard]] double fps() const noexcept;
+
   [[nodiscard]] const std::filesystem::path&
   sessionDirectory() const noexcept;
   [[nodiscard]] std::uint64_t savedCount() const noexcept;
+  [[nodiscard]] const std::string& lastSavedFilename() const noexcept;
 
 private:
+  bool writePng(
+    const cv::Mat& image,
+    std::chrono::steady_clock::time_point timestamp);
+
   TimedImageSaverConfig config_;
   std::filesystem::path session_directory_;
   std::optional<std::chrono::steady_clock::time_point>
@@ -38,6 +52,7 @@ private:
     last_saved_timestamp_;
   std::uint64_t next_file_index_ = 1;
   std::uint64_t saved_count_ = 0;
+  std::string last_saved_filename_;
 };
 
 }  // namespace vision_tools

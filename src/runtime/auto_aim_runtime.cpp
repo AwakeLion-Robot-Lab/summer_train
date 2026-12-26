@@ -461,6 +461,7 @@ void AutoAimRuntime::run() {
 
   cv::Mat frame;
   std::chrono::steady_clock::time_point timestamp;
+  cv::Size checked_frame_size{};
   // "规划结束 -> 串口发出"的实测耗时。本帧的值要等规划做完才知道，所以
   // 用上一帧的量代入本帧的延迟链；这一段帧间基本恒定。
   double measured_plan_to_send = 0.0;
@@ -529,6 +530,26 @@ void AutoAimRuntime::run() {
         sendAimSafeHold();
       }
       continue;
+    }
+    if (camera_calibration && frame.size() != checked_frame_size) {
+      checked_frame_size = frame.size();
+      if (!camera_calibration->matchesImageSize(checked_frame_size)) {
+        L6Telemetry::logError(
+          "Camera frame size does not match calibration image_size; disabling L3 tracker and Buff runtime",
+          "frame", checked_frame_size.width, checked_frame_size.height,
+          "calibrated", camera_calibration->image_size.width,
+          camera_calibration->image_size.height);
+        tracker.reset();
+        buff_runtime.reset();
+        if (web_sink) {
+          web_sink->writeEvent(
+            "calibration_size_mismatch",
+            std::to_string(checked_frame_size.width) + "x" +
+            std::to_string(checked_frame_size.height) + " != " +
+            std::to_string(camera_calibration->image_size.width) + "x" +
+            std::to_string(camera_calibration->image_size.height));
+        }
+      }
     }
     // 检测/叠加层可能改写 frame；仅在启用录像时保留相机原图。
     const cv::Mat raw_record_frame = raw_recorder ? frame.clone() : cv::Mat{};

@@ -21,6 +21,17 @@ int main()
     std::abs(timeline.secondsAt(2) - 0.05) < 1e-9 &&
     timeline.frameAt(0.03) == 1 &&
     std::abs(timeline.fps() - 40.0) < 1e-9;
+  auto mkv_path = path;
+  mkv_path.replace_extension(".mkv");
+  const auto mkv_timeline = vision_tools::loadFrameTimeline(mkv_path, 25.0, 99);
+  if (mkv_timeline.capture_seconds.size() != 3) return 2;
+  bool rejected_mismatch = false;
+  try {
+    vision_tools::loadFrameTimeline(path, 90.0, 99);
+  } catch (const std::runtime_error&) {
+    rejected_mismatch = true;
+  }
+  if (!rejected_mismatch) return 3;
   std::filesystem::remove(pose);
   const auto fallback = vision_tools::loadFrameTimeline(
     path, 90.0, 3, vision_tools::TimingSource::Auto);

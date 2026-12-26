@@ -23,6 +23,7 @@ public:
     std::chrono::milliseconds timeout) override;
   void stop() override;
   L1Sensor::CameraStats stats() const override;
+  bool setExposureGain(double exposure_ms, double gain) override;
 
 private:
   struct CameraData

@@ -1,0 +1,668 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>FSVISION · 相机标定工作台</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/calibration.css') }}" />
+    <script defer src="{{ url_for('static', filename='js/calibration.js') }}"></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="返回 FSVISION 调试台">FSVISION</a>
+        <div class="breadcrumbs" aria-label="当前位置">
+          <strong>AW_Vision</strong><i>/</i><a href="/">视觉调试</a><i>/</i><span>相机标定工作台</span>
+        </div>
+        <div class="topbar-spacer"></div>
+        <div class="system-readout" aria-label="标定工具链状态">
+          <div class="status-pill" id="bin-calibrator-pill" data-state="pending">
+            <span class="status-led"></span>
+            <span><b>INTRINSIC</b><small id="bin-calibrator-text">检测中</small></span>
+          </div>
+          <div class="status-pill" id="bin-handeye-pill" data-state="pending">
+            <span class="status-led"></span>
+            <span><b>HANDEYE</b><small id="bin-handeye-text">检测中</small></span>
+          </div>
+          <div class="status-pill" id="active-config-pill" data-state="pending">
+            <span class="status-led"></span>
+            <span><b>CONFIG</b><small id="active-config-text">读取中</small></span>
+          </div>
+        </div>
+        <div class="clock-readout">
+          <span>ACTIVE CAM</span>
+          <strong id="active-cam-name">—</strong>
+        </div>
+      </header>
+
+      <nav class="side-rail" aria-label="工作区切换">
+        <a class="rail-item" href="/" title="返回实时视觉调试台" aria-label="视觉调试">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="5" width="18" height="13" rx="1"/><path d="M8 21h8M12 18v3"/></svg>
+          <span>视觉调试</span>
+        </a>
+        <button class="rail-item active" type="button" data-cal-tab="dataset" title="采图与数据集" aria-label="采图与数据集">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="5" width="18" height="14" rx="1"/><circle cx="12" cy="12" r="3.5"/><path d="M8 5l1.5-2h5L16 5"/></svg>
+          <span>采图与数据集</span>
+        </button>
+        <button class="rail-item" type="button" data-cal-tab="intrinsic" title="内参标定与诊断" aria-label="内参标定与诊断">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="3" width="18" height="18" rx="1"/><path d="M9 3v18M15 3v18M3 9h18M3 15h18"/></svg>
+          <span>内参标定</span>
+        </button>
+        <button class="rail-item" type="button" data-cal-tab="extrinsic" title="手眼外参 T_barrel_camera" aria-label="手眼外参">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 3v18M3 12h18"/><circle cx="12" cy="12" r="5"/><path d="m17 7 3-3"/></svg>
+          <span>手眼外参</span>
+        </button>
+        <button class="rail-item" type="button" data-cal-tab="history" title="历史标定对比" aria-label="历史对比">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M4 19V9M10 19V5M16 19v-7M22 19H2"/></svg>
+          <span>历史对比</span>
+        </button>
+      </nav>
+
+      <main class="workspace cal-workspace">
+        <!-- Active Camera Config Banner -->
+        <section class="cal-summary-strip" aria-label="当前生效标定摘要">
+          <div class="summary-item">
+            <span>配置文件</span>
+            <strong id="cfg-path">config/camera_config.yaml</strong>
+          </div>
+          <div class="summary-item">
+            <span>标定分辨率</span>
+            <strong id="cfg-resolution">—</strong>
+          </div>
+          <div class="summary-item">
+            <span>焦距 fx / fy</span>
+            <strong id="cfg-focal">—</strong>
+          </div>
+          <div class="summary-item">
+            <span>主点 cx / cy</span>
+            <strong id="cfg-pp">—</strong>
+          </div>
+          <div class="summary-item">
+            <span>畸变 k1, k2, p1, p2, k3</span>
+            <strong id="cfg-dist">—</strong>
+          </div>
+          <div class="summary-item">
+            <span>枪管外参 T_barrel_camera</span>
+            <strong id="cfg-extrinsics">—</strong>
+          </div>
+          <button type="button" class="secondary" id="refreshAllBtn">刷新全部</button>
+        </section>
+
+        <!-- Sub-navigation Tabs -->
+        <div class="cal-tabbar" role="tablist">
+          <button type="button" class="cal-tab active" data-cal-tab="dataset">1 · 采图与覆盖预检</button>
+          <button type="button" class="cal-tab" data-cal-tab="intrinsic">2 · 内参标定与诊断</button>
+          <button type="button" class="cal-tab" data-cal-tab="extrinsic">3 · 手眼外参 T_barrel_camera</button>
+          <button type="button" class="cal-tab" data-cal-tab="history">4 · 历史标定对比</button>
+        </div>
+
+        <!-- TAB 1: Dataset, Live Capture & ROS 4D Coverage Scan -->
+        <section class="cal-pane active" id="pane-dataset">
+          <div class="cal-grid-2">
+            <!-- Left: Session Management, Upload, Capture -->
+            <div class="cal-col">
+              <article class="cal-card">
+                <div class="cal-card-head">
+                  <div>
+                    <span class="panel-index">LIVE CAMERA STUDIO</span>
+                    <h2>实时预览与采图控制</h2>
+                  </div>
+                  <div class="card-actions">
+                    <label class="toggle-line"><input type="checkbox" id="captureGuideToggle" checked /><span>四角引导框</span></label>
+                    <span class="badge" id="capture-status-badge" data-state="idle">OFFLINE</span>
+                  </div>
+                </div>
+                <div class="cal-card-body">
+                  <!-- Live Camera Preview Stage -->
+                  <div class="capture-stage" id="captureLiveStage" data-running="false">
+                    <div class="capture-placeholder" id="capturePlaceholder">
+                      <strong>相机预览未启动</strong>
+                      <small>点击下方「打开相机预览」实时查看画面，支持手动快门 / 自动连拍与在线调曝光</small>
+                    </div>
+                    <img id="captureStreamImg" alt="实时相机预览画面" hidden />
+                    <div class="capture-guide-overlay" id="captureGuideOverlay">
+                      <span class="guide-corner tl">TL</span>
+                      <span class="guide-corner tr">TR</span>
+                      <span class="guide-corner bl">BL</span>
+                      <span class="guide-corner br">BR</span>
+                      <span class="guide-cross"></span>
+                    </div>
+                    <div class="shutter-flash" id="shutterFlash"></div>
+                    <div class="capture-hud hud-tl" id="captureHudLeft">STANDBY</div>
+                    <div class="capture-hud hud-tr" id="captureHudRight">EXP — · GAIN —</div>
+                  </div>
+
+                  <!-- Start / Stop & Mode Switcher -->
+                  <div class="capture-primary-bar">
+                    <div class="mode-switch" role="group" aria-label="拍照模式">
+                      <button type="button" class="mode-btn active" id="modeManualBtn" data-cap-mode="manual">手动拍照</button>
+                      <button type="button" class="mode-btn" id="modeAutoBtn" data-cap-mode="auto">自动拍照</button>
+                    </div>
+                    <button type="button" id="startCaptureBtn">打开相机预览</button>
+                    <button type="button" id="stopCaptureBtn" class="danger" disabled>关闭相机</button>
+                  </div>
+
+                  <!-- Shutter Controls (Manual / Auto) -->
+                  <div class="shutter-bar">
+                    <button type="button" id="snapPhotoBtn" class="shutter-btn" disabled>拍照 (Space)</button>
+                    <div class="auto-controls" id="autoControls" hidden>
+                      <label class="compact-field">自动帧率 (FPS)
+                        <input type="number" id="captureFps" value="1.0" min="0.2" max="15" step="0.2" />
+                      </label>
+                      <button type="button" id="pauseAutoBtn" class="secondary" disabled>暂停自动拍</button>
+                    </div>
+                    <span class="saved-counter" id="captureSavedCounter">已拍 <b>0</b> 张</span>
+                  </div>
+
+                  <!-- Real-Time Exposure & Gain Controls -->
+                  <div class="cam-params-panel">
+                    <div class="cam-param-head">
+                      <span>实时相机参数（拖动即时生效）</span>
+                      <button type="button" class="secondary small-btn" id="saveCamParamsBtn">保存曝光/增益到 YAML</button>
+                    </div>
+
+                    <div class="slider-control-row">
+                      <div class="slider-label-row">
+                        <label for="captureExposureInput">曝光时间 (ms)</label>
+                        <div class="preset-chips" id="exposurePresets">
+                          <button type="button" class="chip-btn" data-exp="0.5">0.5</button>
+                          <button type="button" class="chip-btn" data-exp="1.0">1</button>
+                          <button type="button" class="chip-btn" data-exp="2.0">2</button>
+                          <button type="button" class="chip-btn" data-exp="5.0">5</button>
+                          <button type="button" class="chip-btn" data-exp="10.0">10</button>
+                        </div>
+                        <input type="number" id="captureExposureInput" value="0.8" min="0.05" max="500" step="0.1" />
+                      </div>
+                      <input type="range" id="captureExposureRange" min="0.1" max="30" step="0.1" value="0.8" />
+                    </div>
+
+                    <div class="slider-control-row">
+                      <div class="slider-label-row">
+                        <label for="captureGainInput">增益 Gain (dB)</label>
+                        <input type="number" id="captureGainInput" value="16.0" min="0" max="48" step="0.5" />
+                      </div>
+                      <input type="range" id="captureGainRange" min="0" max="24" step="0.5" value="16.0" />
+                    </div>
+                  </div>
+
+                  <!-- Last Captured Photo Strip -->
+                  <div class="last-shot-strip" id="lastShotStrip" hidden>
+                    <img id="lastShotThumb" alt="刚拍摄的照片预览" />
+                    <div class="last-shot-meta">
+                      <strong id="lastShotName">—</strong>
+                      <small id="lastShotDetail">点击预览大图，确认清晰无模糊</small>
+                    </div>
+                    <div class="card-actions">
+                      <button type="button" class="secondary small-btn" id="viewLastShotBtn">预览大图</button>
+                      <button type="button" class="ghost-danger small-btn" id="deleteLastShotBtn">删除重拍</button>
+                    </div>
+                  </div>
+
+                  <p class="muted-note" id="captureStatusNote">打开相机后自动创建新会话目录，原始无损 PNG 写入 <code>calibration_images/</code>。</p>
+                </div>
+              </article>
+
+              <article class="cal-card">
+                <div class="cal-card-head">
+                  <div>
+                    <span class="panel-index">DATASET SESSIONS</span>
+                    <h2>采图会话与拖拽上传</h2>
+                  </div>
+                  <button type="button" class="secondary" id="reloadSessionsBtn">刷新会话</button>
+                </div>
+                <div class="cal-card-body">
+                  <div class="dropzone" id="uploadDropzone">
+                    <div class="dropzone-copy">
+                      <strong>拖拽 PNG/JPG 标定图（可选 poses.txt）到此处，或点击选择</strong>
+                      <small>自动归入指定或新建时间戳会话目录</small>
+                    </div>
+                    <div class="dropzone-controls">
+                      <input type="text" id="uploadSessionName" placeholder="留空自动生成时间戳会话名" />
+                      <input type="file" id="uploadFileInput" multiple accept=".png,.jpg,.jpeg,.txt" hidden />
+                      <button type="button" class="secondary" id="pickFilesBtn">选择文件上传</button>
+                    </div>
+                  </div>
+                  <div class="session-list" id="sessionList"></div>
+                </div>
+              </article>
+            </div>
+
+            <!-- Right: ROS 4D Coverage Pre-Check & Thumbnail Inspector -->
+            <div class="cal-col">
+              <article class="cal-card">
+                <div class="cal-card-head">
+                  <div>
+                    <span class="panel-index">ROS-STYLE 4D COVERAGE PRE-CHECK</span>
+                    <h2>覆盖度与角点质量预检</h2>
+                  </div>
+                  <div class="card-actions">
+                    <button type="button" id="scanSessionBtn" disabled>扫描当前会话</button>
+                    <button type="button" class="secondary" id="goCalibrateBtn" disabled>前往内参标定 →</button>
+                  </div>
+                </div>
+                <div class="cal-card-body">
+                  <div class="scan-params-row">
+                    <label>标定板
+                      <select id="scanPattern">
+                        <option value="checkerboard" selected>棋盘格 (Checkerboard)</option>
+                        <option value="symmetric_circles">对称圆点 (Symmetric Circles)</option>
+                        <option value="asymmetric_circles">非对称圆点 (Asymmetric Circles)</option>
+                      </select>
+                    </label>
+                    <label>列 (cols)<input type="number" id="scanCols" value="11" min="2" max="40" /></label>
+                    <label>行 (rows)<input type="number" id="scanRows" value="8" min="2" max="40" /></label>
+                    <label>格距 (mm)<input type="number" id="scanSquareSize" value="15" min="0.1" step="0.5" /></label>
+                  </div>
+
+                  <div class="coverage-dashboard">
+                    <div class="coverage-bars">
+                      <div class="cov-bar-row"><span>X 水平覆盖</span><div class="bar-track"><div class="bar-fill" id="bar-x"></div></div><b id="val-x">—</b></div>
+                      <div class="cov-bar-row"><span>Y 垂直覆盖</span><div class="bar-track"><div class="bar-fill" id="bar-y"></div></div><b id="val-y">—</b></div>
+                      <div class="cov-bar-row"><span>Size 远近尺度</span><div class="bar-track"><div class="bar-fill" id="bar-size"></div></div><b id="val-size">—</b></div>
+                      <div class="cov-bar-row"><span>Skew 倾斜视角</span><div class="bar-track"><div class="bar-fill" id="bar-skew"></div></div><b id="val-skew">—</b></div>
+                      <div class="corner-flags" id="scanCornerFlags">
+                        <span class="corner-chip" data-ok="false">TL 左上角</span>
+                        <span class="corner-chip" data-ok="false">TR 右上角</span>
+                        <span class="corner-chip" data-ok="false">BL 左下角</span>
+                        <span class="corner-chip" data-ok="false">BR 右下角</span>
+                      </div>
+                      <p class="muted-note" id="scanSummaryText">选择一个会话后点击「扫描当前会话」，可快速检查角点检出率、四角覆盖与模糊图。</p>
+                    </div>
+                    <div class="heatmap-box">
+                      <canvas id="scanHeatmapCanvas" width="360" height="240" aria-label="空间角点密度热力图"></canvas>
+                      <small>6×4 空间角点密度热力图 + 棋盘中心分布</small>
+                    </div>
+                  </div>
+                </div>
+              </article>
+
+              <article class="cal-card">
+                <div class="cal-card-head">
+                  <div>
+                    <span class="panel-index">FRAME GALLERY</span>
+                    <h2>会话图像浏览 <span class="head-count" id="galleryCount">0 张</span></h2>
+                  </div>
+                  <div class="filter-pills" id="galleryFilter">
+                    <button type="button" class="pill active" data-filter="all">全部</button>
+                    <button type="button" class="pill" data-filter="passed">合格</button>
+                    <button type="button" class="pill" data-filter="rejected">未检出/模糊</button>
+                  </div>
+                </div>
+                <div class="cal-card-body">
+                  <div class="thumb-grid" id="thumbGrid">
+                    <div class="empty-hint">请选择左侧采图会话</div>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: Intrinsic Calibration & Rich Diagnostics -->
+        <section class="cal-pane" id="pane-intrinsic" hidden>
+          <div class="cal-grid-sidebar">
+            <!-- Left Sidebar: Run Config + Result Selector -->
+            <div class="cal-col">
+              <article class="cal-card">
+                <div class="cal-card-head">
+                  <div>
+                    <span class="panel-index">CALIBRATION RUNNER</span>
+                    <h2>内参标定参数</h2>
+                  </div>
+                </div>
+                <div class="cal-card-body">
+                  <div class="form-stack">
+                    <label>输入图像会话
+                      <select id="runSessionSelect"></select>
+                    </label>
+                    <label>标定板类型
+                      <select id="runPattern">
+                        <option value="checkerboard" selected>棋盘格 (findChessboardCornersSB)</option>
+                        <option value="symmetric_circles">对称圆点阵列</option>
+                        <option value="asymmetric_circles">非对称圆点阵列</option>
+                      </select>
+                    </label>
+                    <div class="form-row-3">
+                      <label>内角点列<input type="number" id="runCols" value="11" min="2" max="40" /></label>
+                      <label>内角点行<input type="number" id="runRows" value="8" min="2" max="40" /></label>
+                      <label>格距 (mm)<input type="number" id="runSquareSize" value="15.0" min="0.1" step="0.5" /></label>
+                    </div>
+                    <div class="form-row-2">
+                      <label>最多视角 max_views<input type="number" id="runMaxViews" value="100" min="10" max="1000" /></label>
+                      <label>最少视角 min_views<input type="number" id="runMinViews" value="20" min="10" max="500" /></label>
+                    </div>
+                    <div class="form-row-3">
+                      <label>最大模糊 (px)<input type="number" id="runMaxSharpness" value="5.0" min="0.5" max="20" step="0.5" /></label>
+                      <label>最小对比度<input type="number" id="runMinContrast" value="30" min="5" max="200" /></label>
+                      <label>最小面积比<input type="number" id="runMinArea" value="0.005" min="0.001" max="0.5" step="0.001" /></label>
+                    </div>
+                    <div class="form-row-2">
+                      <label>Bootstrap 重采样<input type="number" id="runBootstrap" value="0" min="0" max="200" step="10" /></label>
+                      <label class="checkbox-field" title="借鉴 MRCal / OpenCV calibrateCameraRO，联合优化非完美平面标定板微弯形变（建议倾斜视角 Skew 较充分时开启）">
+                        <input type="checkbox" id="runReleasingObject" />
+                        <span>启用 Releasing-Object (RO)</span>
+                      </label>
+                    </div>
+                    <button type="button" id="startCalibrationBtn" class="primary-wide">运行高精度标定</button>
+                  </div>
+
+                  <div class="job-terminal" id="jobTerminal">
+                    <div class="terminal-head">
+                      <span>任务日志</span>
+                      <span class="badge" id="jobStatusBadge" data-state="idle">READY</span>
+                    </div>
+                    <pre id="jobLogPre">等待运行标定任务…</pre>
+                  </div>
+                </div>
+              </article>
+
+              <article class="cal-card">
+                <div class="cal-card-head">
+                  <div>
+                    <span class="panel-index">SAVED RESULTS</span>
+                    <h2>标定结果列表</h2>
+                  </div>
+                  <button type="button" class="secondary" id="reloadResultsBtn">刷新</button>
+                </div>
+                <div class="cal-card-body">
+                  <div class="result-list" id="resultList"></div>
+                </div>
+              </article>
+            </div>
+
+            <!-- Right Main Area: Interactive Diagnostics -->
+            <div class="cal-col">
+              <article class="cal-card">
+                <div class="cal-card-head">
+                  <div>
+                    <span class="panel-index">QUALITY GATE & INTRINSICS</span>
+                    <h2 id="detailResultTitle">请选择或运行一次标定</h2>
+                  </div>
+                  <div class="card-actions">
+                    <span class="badge" id="detailQualityBadge" data-state="idle">—</span>
+                    <button type="button" id="applyToConfigBtn" disabled>写入 camera_config.yaml</button>
+                  </div>
+                </div>
+                <div class="cal-card-body">
+                  <div class="kpi-grid" id="detailKpiGrid">
+                    <div class="kpi-box"><span>总体 RMS</span><strong id="kpi-rms">—</strong><small>门槛 ≤ 0.25 px</small></div>
+                    <div class="kpi-box"><span>5 折 CV RMS</span><strong id="kpi-cv">—</strong><small>门槛 ≤ 0.30 px</small></div>
+                    <div class="kpi-box"><span>单图 P95</span><strong id="kpi-p95">—</strong><small>门槛 ≤ 0.35 px</small></div>
+                    <div class="kpi-box"><span>有效视角</span><strong id="kpi-views">—</strong><small id="kpi-model">—</small></div>
+                    <div class="kpi-box"><span>焦距 fx / fy</span><strong id="kpi-focal">—</strong><small id="kpi-focal-std">—</small></div>
+                    <div class="kpi-box"><span>主点 cx / cy</span><strong id="kpi-pp">—</strong><small id="kpi-fov">—</small></div>
+                  </div>
+                  <div class="matrix-strip">
+                    <div class="matrix-box">
+                      <span>CAMERA MATRIX (K)</span>
+                      <pre id="detailCameraMatrix">—</pre>
+                    </div>
+                    <div class="matrix-box">
+                      <span>DISTORTION [k1, k2, p1, p2, k3]</span>
+                      <pre id="detailDistCoeffs">—</pre>
+                      <div id="detailRoInfo" class="ro-info"></div>
+                    </div>
+                  </div>
+                  <div id="detailAlerts" class="alerts-stack"></div>
+                </div>
+              </article>
+
+              <!-- Interactive Charts Row: Per-View Error Bar + Radial Distortion / Coverage -->
+              <div class="cal-grid-2">
+                <article class="cal-card">
+                  <div class="cal-card-head">
+                    <div>
+                      <span class="panel-index">PER-VIEW REPROJECTION ERROR</span>
+                      <h2>逐帧误差柱状图（点击柱子看原图）</h2>
+                    </div>
+                    <span class="panel-meta" id="errorChartMeta">—</span>
+                  </div>
+                  <div class="cal-card-body">
+                    <div class="canvas-wrap"><canvas id="perViewErrorCanvas" width="560" height="230"></canvas></div>
+                    <div class="selected-frame-bar" id="selectedFrameBar">点击任意柱子查看该帧的清晰度、面积比与原图</div>
+                  </div>
+                </article>
+
+                <article class="cal-card">
+                  <div class="cal-card-head">
+                    <div>
+                      <span class="panel-index">RADIAL DISTORTION & COVERAGE</span>
+                      <h2>径向畸变曲线与空间覆盖</h2>
+                    </div>
+                    <div class="filter-pills" id="diagViewSwitch">
+                      <button type="button" class="pill active" data-diag="residual_field">残差向量场</button>
+                      <button type="button" class="pill" data-diag="coverage">覆盖热力图</button>
+                      <button type="button" class="pill" data-diag="distortion_curve">畸变曲线</button>
+                    </div>
+                  </div>
+                  <div class="cal-card-body">
+                    <div class="diag-stage">
+                      <img id="diagImage" alt="标定诊断图" />
+                      <canvas id="distortionCurveCanvas" width="560" height="260" hidden></canvas>
+                    </div>
+                  </div>
+                </article>
+              </div>
+
+              <!-- Interactive Undistortion Before/After Split Slider -->
+              <article class="cal-card">
+                <div class="cal-card-head">
+                  <div>
+                    <span class="panel-index">UNDISTORTION INSPECTOR</span>
+                    <h2>去畸变前后交互对比（拖动分割线检验直线度）</h2>
+                  </div>
+                  <div class="card-actions">
+                    <select id="previewImageSelect"></select>
+                    <label class="toggle-line"><input type="checkbox" id="undistortGridToggle" checked /><span>直线辅助网格</span></label>
+                  </div>
+                </div>
+                <div class="cal-card-body">
+                  <div class="split-compare-wrap">
+                    <canvas id="splitCompareCanvas" width="960" height="540"></canvas>
+                    <div class="split-controls">
+                      <span>原图 ORIGINAL</span>
+                      <input type="range" id="splitSlider" min="0" max="100" value="50" aria-label="去畸变对比分割线" />
+                      <span>去畸变 UNDISTORTED</span>
+                    </div>
+                  </div>
+                </div>
+              </article>
+
+              <!-- Per-Image Table -->
+              <article class="cal-card">
+                <div class="cal-card-head">
+                  <div>
+                    <span class="panel-index">IMAGE DIAGNOSTIC TABLE</span>
+                    <h2>样本帧明细</h2>
+                  </div>
+                  <div class="filter-pills" id="tableFilter">
+                    <button type="button" class="pill active" data-tfilter="all">全部</button>
+                    <button type="button" class="pill" data-tfilter="used">已使用</button>
+                    <button type="button" class="pill" data-tfilter="rejected">已剔除/未检出</button>
+                  </div>
+                </div>
+                <div class="cal-card-body">
+                  <div class="table-scroll">
+                    <table class="cal-table">
+                      <thead>
+                        <tr>
+                          <th>文件</th>
+                          <th>状态</th>
+                          <th>重投影误差 (px)</th>
+                          <th>清晰度 (px)</th>
+                          <th>对比度</th>
+                          <th>面积比</th>
+                          <th>说明</th>
+                        </tr>
+                      </thead>
+                      <tbody id="imageReportBody"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: Hand-Eye / T_barrel_camera Extrinsics -->
+        <section class="cal-pane" id="pane-extrinsic" hidden>
+          <div class="cal-grid-2">
+            <!-- Left: Automated Hand-Eye Solver -->
+            <article class="cal-card">
+              <div class="cal-card-head">
+                <div>
+                  <span class="panel-index">HAND-EYE SOLVER (AX=XB)</span>
+                  <h2>云台手眼外参自动标定</h2>
+                </div>
+                <span class="badge" id="handEyeQualityBadge" data-state="idle">READY</span>
+              </div>
+              <div class="cal-card-body">
+                <p class="muted-note">
+                  参考 <code>sp_vision_25</code>：固定标定板，转动云台在多组 yaw/pitch 姿态下采集图像并配对 <code>poses.txt</code>（每行 <code>filename qw qx qy qz [tx ty tz]</code>，表示 <code>T_world_barrel</code>），自动对比 OpenCV 5 种手眼求解器并以世界系标定板位姿一致性择优。
+                </p>
+                <div class="form-stack">
+                  <label>包含图像与 poses.txt 的会话目录
+                    <select id="heSessionSelect"></select>
+                  </label>
+                  <div class="form-row-3">
+                    <label>标定板
+                      <select id="hePattern">
+                        <option value="checkerboard" selected>棋盘格</option>
+                        <option value="symmetric_circles">对称圆点</option>
+                        <option value="asymmetric_circles">非对称圆点</option>
+                      </select>
+                    </label>
+                    <label>列 (cols)<input type="number" id="heCols" value="11" min="2" /></label>
+                    <label>行 (rows)<input type="number" id="heRows" value="8" min="2" /></label>
+                  </div>
+                  <div class="form-row-3">
+                    <label>格距 (mm)<input type="number" id="heSquareSize" value="15.0" step="0.5" /></label>
+                    <label>最少视角<input type="number" id="heMinViews" value="8" min="4" /></label>
+                    <label>求解器
+                      <select id="heMethod">
+                        <option value="auto" selected>自动择优 (auto)</option>
+                        <option value="tsai">Tsai</option>
+                        <option value="park">Park</option>
+                        <option value="horaud">Horaud</option>
+                        <option value="andreff">Andreff</option>
+                        <option value="daniilidis">Daniilidis</option>
+                      </select>
+                    </label>
+                  </div>
+                  <button type="button" id="runHandEyeBtn" class="primary-wide">运行手眼外参标定</button>
+                </div>
+
+                <div id="handEyeResultBox" class="he-result-box" hidden>
+                  <div class="kpi-grid kpi-grid-3">
+                    <div class="kpi-box"><span>选中求解器</span><strong id="he-method">—</strong><small id="he-views">—</small></div>
+                    <div class="kpi-box"><span>旋转一致性</span><strong id="he-rot-rms">—</strong><small>目标 ≤ 1.0°</small></div>
+                    <div class="kpi-box"><span>平移一致性</span><strong id="he-trans-rms">—</strong><small id="he-cond">—</small></div>
+                  </div>
+                  <div id="heWarnings" class="alerts-stack"></div>
+                  <button type="button" class="secondary" id="loadHandEyeToEditorBtn">载入右侧外参编辑器</button>
+                </div>
+              </div>
+            </article>
+
+            <!-- Right: T_barrel_camera Fine-Tuner & Safe YAML Writer -->
+            <article class="cal-card">
+              <div class="cal-card-head">
+                <div>
+                  <span class="panel-index">STATIC EXTRINSICS EDITOR</span>
+                  <h2>T_barrel_camera 校验与安装角微调</h2>
+                </div>
+                <span class="badge" id="extSo3Badge" data-state="ok">SO(3)</span>
+              </div>
+              <div class="cal-card-body">
+                <p class="muted-note">
+                  以名义光学→枪管轴向 <code>[[0,0,1],[-1,0,0],[0,-1,0]]</code> 为基准，叠加机械安装偏角（barrel 系 Roll/Pitch/Yaw，单位度）与平移（单位米），实时保证严格正交 <code>det = +1</code>。
+                </p>
+                <div class="form-row-3">
+                  <label>Roll 偏角 (°)<input type="number" id="extRoll" value="0" step="0.05" /></label>
+                  <label>Pitch 偏角 (°)<input type="number" id="extPitch" value="0" step="0.05" /></label>
+                  <label>Yaw 偏角 (°)<input type="number" id="extYaw" value="0" step="0.05" /></label>
+                </div>
+                <div class="form-row-3">
+                  <label>平移 X 前 (m)<input type="number" id="extTx" value="0.06971" step="0.001" /></label>
+                  <label>平移 Y 左 (m)<input type="number" id="extTy" value="0.0655" step="0.001" /></label>
+                  <label>平移 Z 上 (m)<input type="number" id="extTz" value="0.040" step="0.001" /></label>
+                </div>
+                <div class="matrix-box">
+                  <span>PREVIEW T_barrel_camera (YAML)</span>
+                  <pre id="extPreviewYaml">—</pre>
+                </div>
+                <div class="card-actions-row">
+                  <button type="button" class="secondary" id="resetNominalExtBtn">恢复当前配置值</button>
+                  <button type="button" id="saveExtrinsicsBtn">保存 T_barrel_camera 到 YAML</button>
+                </div>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- TAB 4: Historical Results Comparison -->
+        <section class="cal-pane" id="pane-history" hidden>
+          <article class="cal-card">
+            <div class="cal-card-head">
+              <div>
+                <span class="panel-index">HISTORICAL BENCHMARK</span>
+                <h2>历史标定结果横向对比</h2>
+              </div>
+              <button type="button" class="secondary" id="refreshHistoryBtn">刷新列表</button>
+            </div>
+            <div class="cal-card-body">
+              <div class="table-scroll">
+                <table class="cal-table">
+                  <thead>
+                    <tr>
+                      <th>结果目录</th>
+                      <th>门禁</th>
+                      <th>模型</th>
+                      <th>RO</th>
+                      <th>有效帧</th>
+                      <th>RMS (px)</th>
+                      <th>CV RMS (px)</th>
+                      <th>P95 (px)</th>
+                      <th>fx / fy</th>
+                      <th>cx / cy</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="historyTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </article>
+        </section>
+      </main>
+
+      <footer class="statusbar">
+        <span>module: vision_tools_calibration</span>
+        <span>modes: Checkerboard / Circles / Releasing-Object / Hand-Eye</span>
+        <div class="statusbar-spacer"></div>
+        <span>离线安全 · 修改 YAML 前自动生成 .bak 备份</span>
+      </footer>
+    </div>
+
+    <!-- Image Lightbox Modal -->
+    <div class="modal-backdrop" id="imageModal" hidden>
+      <div class="modal-box">
+        <div class="modal-head">
+          <strong id="modalTitle">—</strong>
+          <div class="card-actions">
+            <button type="button" class="ghost-danger" id="modalDeleteBtn" hidden>删除此图</button>
+            <button type="button" class="secondary" id="modalCloseBtn">关闭</button>
+          </div>
+        </div>
+        <div class="modal-body">
+          <img id="modalImg" alt="标定帧大图预览" />
+          <p id="modalCaption" class="muted-note"></p>
+        </div>
+      </div>
+    </div>
+
+    <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
+  </body>
+</html>

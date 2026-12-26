@@ -48,6 +48,10 @@ struct Observation {
   double area_ratio{};
   double sharpness{};
   double contrast{};
+  double skew{};
+  double horizontal_perspective{};
+  double vertical_perspective{};
+  double roll{};
   double reprojection_error{std::numeric_limits<double>::quiet_NaN()};
   bool detected{};
   bool quality_passed{};
@@ -64,12 +68,19 @@ struct FitResult {
   std::vector<cv::Mat> rotation_vectors;
   std::vector<cv::Mat> translation_vectors;
   std::vector<double> per_view_errors;
+  std::vector<cv::Point3f> refined_object_points;
+  double max_board_deviation{};
 };
 
 struct BootstrapResult {
   int requested{};
   int succeeded{};
   std::vector<double> parameter_std_deviations;
+};
+
+struct DistortionSample {
+  double r_norm{};
+  double dr_px{};
 };
 
 double finiteOrZero(double value)
@@ -85,6 +96,31 @@ std::string lowerCase(std::string value)
       return static_cast<char>(std::tolower(character));
     });
   return value;
+}
+
+std::string escapeJson(const std::string& input)
+{
+  std::ostringstream out;
+  for (const unsigned char ch : input) {
+    switch (ch) {
+      case '"': out << "\\\""; break;
+      case '\\': out << "\\\\"; break;
+      case '\b': out << "\\b"; break;
+      case '\f': out << "\\f"; break;
+      case '\n': out << "\\n"; break;
+      case '\r': out << "\\r"; break;
+      case '\t': out << "\\t"; break;
+      default:
+        if (ch < 0x20) {
+          out << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+              << static_cast<int>(ch) << std::dec;
+        } else {
+          out << static_cast<char>(ch);
+        }
+        break;
+    }
+  }
+  return out.str();
 }
 
 bool naturalLess(
@@ -194,21 +230,42 @@ std::vector<std::filesystem::path> discoverImages(
   return paths;
 }
 
-void validateOptions(const CameraCalibratorOptions& options)
+void validateCommonOptions(const CameraCalibratorOptions& options)
 {
   if (options.input_directory.empty()) {
     throw std::invalid_argument("calibration input directory is empty");
   }
-  if (options.output_root.empty()) {
-    throw std::invalid_argument("calibration output directory is empty");
-  }
   if (options.pattern_size.width < 2 || options.pattern_size.height < 2) {
     throw std::invalid_argument(
-      "checkerboard inner-corner dimensions must both be at least 2");
+      "pattern dimensions must both be at least 2");
   }
   if (!std::isfinite(options.square_size) || options.square_size <= 0.0) {
     throw std::invalid_argument(
-      "checkerboard square size must be a finite positive number");
+      "pattern square/spacing size must be a finite positive number");
+  }
+  if (!std::isfinite(options.max_sharpness)
+      || options.max_sharpness <= 0.0) {
+    throw std::invalid_argument(
+      "maximum sharpness must be finite and positive");
+  }
+  if (!std::isfinite(options.min_contrast)
+      || options.min_contrast < 0.0 || options.min_contrast > 255.0) {
+    throw std::invalid_argument(
+      "minimum contrast must be between 0 and 255");
+  }
+  if (!std::isfinite(options.min_board_area_ratio)
+      || options.min_board_area_ratio <= 0.0
+      || options.min_board_area_ratio >= 1.0) {
+    throw std::invalid_argument(
+      "minimum board area ratio must be between 0 and 1");
+  }
+}
+
+void validateOptions(const CameraCalibratorOptions& options)
+{
+  validateCommonOptions(options);
+  if (options.output_root.empty()) {
+    throw std::invalid_argument("calibration output directory is empty");
   }
   if (options.min_views < 10) {
     throw std::invalid_argument(
@@ -217,22 +274,6 @@ void validateOptions(const CameraCalibratorOptions& options)
   if (options.max_views < options.min_views) {
     throw std::invalid_argument(
       "maximum calibration view count must not be below minimum view count");
-  }
-  if (!std::isfinite(options.max_sharpness)
-      || options.max_sharpness <= 0.0) {
-    throw std::invalid_argument(
-      "maximum checkerboard sharpness must be finite and positive");
-  }
-  if (!std::isfinite(options.min_contrast)
-      || options.min_contrast < 0.0 || options.min_contrast > 255.0) {
-    throw std::invalid_argument(
-      "minimum checkerboard contrast must be between 0 and 255");
-  }
-  if (!std::isfinite(options.min_board_area_ratio)
-      || options.min_board_area_ratio <= 0.0
-      || options.min_board_area_ratio >= 1.0) {
-    throw std::invalid_argument(
-      "minimum board area ratio must be between 0 and 1");
   }
   if (options.bootstrap_iterations < 0
       || options.bootstrap_iterations > 1000) {
@@ -260,6 +301,7 @@ void validateOptions(const CameraCalibratorOptions& options)
 }
 
 std::vector<cv::Point3f> makeObjectPoints(
+  CalibrationPatternType pattern_type,
   cv::Size pattern_size,
   double square_size)
 {
@@ -268,10 +310,17 @@ std::vector<cv::Point3f> makeObjectPoints(
     static_cast<std::size_t>(pattern_size.width * pattern_size.height));
   for (int row = 0; row < pattern_size.height; ++row) {
     for (int column = 0; column < pattern_size.width; ++column) {
-      points.emplace_back(
-        static_cast<float>(column * square_size),
-        static_cast<float>(row * square_size),
-        0.0F);
+      if (pattern_type == CalibrationPatternType::AsymmetricCircles) {
+        points.emplace_back(
+          static_cast<float>((2 * column + (row % 2)) * square_size),
+          static_cast<float>(row * square_size),
+          0.0F);
+      } else {
+        points.emplace_back(
+          static_cast<float>(column * square_size),
+          static_cast<float>(row * square_size),
+          0.0F);
+      }
     }
   }
   return points;
@@ -283,6 +332,33 @@ double pointDistance(const cv::Point2f& left, const cv::Point2f& right)
   return std::hypot(
     static_cast<double>(difference.x),
     static_cast<double>(difference.y));
+}
+
+void estimateCircleGridQuality(
+  const cv::Mat& gray,
+  const std::vector<cv::Point2f>& corners,
+  double& sharpness,
+  double& contrast)
+{
+  const cv::Rect bounds = cv::boundingRect(corners) & cv::Rect(0, 0, gray.cols, gray.rows);
+  if (bounds.width < 8 || bounds.height < 8) {
+    sharpness = std::numeric_limits<double>::infinity();
+    contrast = 0.0;
+    return;
+  }
+  const cv::Mat roi = gray(bounds);
+  double min_val = 0.0;
+  double max_val = 0.0;
+  cv::minMaxLoc(roi, &min_val, &max_val);
+  contrast = max_val - min_val;
+
+  cv::Mat laplacian;
+  cv::Laplacian(roi, laplacian, CV_64F);
+  cv::Scalar mean;
+  cv::Scalar stddev;
+  cv::meanStdDev(laplacian, mean, stddev);
+  // Map Laplacian stddev to an equivalent edge-transition width proxy (smaller is sharper).
+  sharpness = 25.0 / std::max(stddev[0], 1.0);
 }
 
 void calculateGeometry(
@@ -334,6 +410,23 @@ void calculateGeometry(
     (right_length - left_length)
     / std::max(right_length + left_length, 1e-9);
 
+  // Measure corner skew (deviation from 90 deg at top-left corner, ROS-style).
+  const cv::Point2d v1{static_cast<double>(tr.x - tl.x), static_cast<double>(tr.y - tl.y)};
+  const cv::Point2d v2{static_cast<double>(bl.x - tl.x), static_cast<double>(bl.y - tl.y)};
+  const double norm1 = std::hypot(v1.x, v1.y);
+  const double norm2 = std::hypot(v2.x, v2.y);
+  double corner_skew = 0.0;
+  if (norm1 > 1e-6 && norm2 > 1e-6) {
+    const double cos_theta = std::clamp((v1.x * v2.x + v1.y * v2.y) / (norm1 * norm2), -1.0, 1.0);
+    corner_skew = std::abs(std::acos(cos_theta) - (CV_PI * 0.5)) / (CV_PI * 0.5);
+  }
+  observation.roll = roll;
+  observation.horizontal_perspective = horizontal_perspective;
+  observation.vertical_perspective = vertical_perspective;
+  observation.skew = std::clamp(
+    std::hypot(horizontal_perspective, vertical_perspective) * 2.5 + corner_skew,
+    0.0, 1.0);
+
   observation.descriptor = {
     observation.center_normalized.x,
     observation.center_normalized.y,
@@ -350,6 +443,103 @@ void calculateGeometry(
     br.y / image_size.height,
     bl.x / image_size.width,
     bl.y / image_size.height};
+}
+
+CoverageMetrics computeCoverageMetrics(
+  const std::vector<Observation>& observations,
+  const std::vector<std::size_t>& indices,
+  cv::Size image_size)
+{
+  CoverageMetrics metrics;
+  metrics.grid_cols = 6;
+  metrics.grid_rows = 4;
+  metrics.grid_counts.assign(
+    static_cast<std::size_t>(metrics.grid_cols * metrics.grid_rows), 0);
+
+  if (indices.empty() || image_size.width <= 0 || image_size.height <= 0) {
+    return metrics;
+  }
+
+  double min_corner_x = 1.0;
+  double max_corner_x = 0.0;
+  double min_corner_y = 1.0;
+  double max_corner_y = 0.0;
+  double min_center_x = 1.0;
+  double max_center_x = 0.0;
+  double min_center_y = 1.0;
+  double max_center_y = 0.0;
+  double min_area = std::numeric_limits<double>::infinity();
+  double max_area = 0.0;
+  double min_h_persp = std::numeric_limits<double>::infinity();
+  double max_h_persp = -std::numeric_limits<double>::infinity();
+  double min_v_persp = std::numeric_limits<double>::infinity();
+  double max_v_persp = -std::numeric_limits<double>::infinity();
+  double max_skew = 0.0;
+
+  for (const auto index : indices) {
+    const auto& obs = observations[index];
+    min_center_x = std::min(min_center_x, obs.center_normalized.x);
+    max_center_x = std::max(max_center_x, obs.center_normalized.x);
+    min_center_y = std::min(min_center_y, obs.center_normalized.y);
+    max_center_y = std::max(max_center_y, obs.center_normalized.y);
+    min_area = std::min(min_area, obs.area_ratio);
+    max_area = std::max(max_area, obs.area_ratio);
+    min_h_persp = std::min(min_h_persp, obs.horizontal_perspective);
+    max_h_persp = std::max(max_h_persp, obs.horizontal_perspective);
+    min_v_persp = std::min(min_v_persp, obs.vertical_perspective);
+    max_v_persp = std::max(max_v_persp, obs.vertical_perspective);
+    max_skew = std::max(max_skew, obs.skew);
+
+    for (const auto& corner : obs.corners) {
+      const double nx = std::clamp(
+        static_cast<double>(corner.x) / image_size.width, 0.0, 0.999999);
+      const double ny = std::clamp(
+        static_cast<double>(corner.y) / image_size.height, 0.0, 0.999999);
+      min_corner_x = std::min(min_corner_x, nx);
+      max_corner_x = std::max(max_corner_x, nx);
+      min_corner_y = std::min(min_corner_y, ny);
+      max_corner_y = std::max(max_corner_y, ny);
+
+      const int col = std::clamp(
+        static_cast<int>(nx * metrics.grid_cols), 0, metrics.grid_cols - 1);
+      const int row = std::clamp(
+        static_cast<int>(ny * metrics.grid_rows), 0, metrics.grid_rows - 1);
+      ++metrics.grid_counts[static_cast<std::size_t>(row * metrics.grid_cols + col)];
+
+      if (nx < 0.25 && ny < 0.25) metrics.corner_quadrants[0] = true;
+      if (nx > 0.75 && ny < 0.25) metrics.corner_quadrants[1] = true;
+      if (nx < 0.25 && ny > 0.75) metrics.corner_quadrants[2] = true;
+      if (nx > 0.75 && ny > 0.75) metrics.corner_quadrants[3] = true;
+    }
+  }
+
+  metrics.center_span_x = std::max(0.0, max_center_x - min_center_x);
+  metrics.center_span_y = std::max(0.0, max_center_y - min_center_y);
+  metrics.min_area_ratio = std::isfinite(min_area) ? min_area : 0.0;
+  metrics.max_area_ratio = max_area;
+  metrics.scale_ratio =
+    metrics.min_area_ratio > 1e-12
+    ? metrics.max_area_ratio / metrics.min_area_ratio
+    : 0.0;
+
+  // ROS-style 4D coverage progress in [0, 1].
+  const double corner_span_x = std::max(0.0, max_corner_x - min_corner_x);
+  const double corner_span_y = std::max(0.0, max_corner_y - min_corner_y);
+  metrics.x_progress = std::clamp(corner_span_x / 0.85, 0.0, 1.0);
+  metrics.y_progress = std::clamp(corner_span_y / 0.85, 0.0, 1.0);
+
+  const double scale_part =
+    metrics.scale_ratio > 1.0
+    ? std::clamp(std::log(metrics.scale_ratio) / std::log(4.0), 0.0, 1.0)
+    : 0.0;
+  const double max_size_part = std::clamp(metrics.max_area_ratio / 0.12, 0.0, 1.0);
+  metrics.size_progress = std::clamp(0.6 * scale_part + 0.4 * max_size_part, 0.0, 1.0);
+
+  const double h_span = std::max(0.0, max_h_persp - min_h_persp);
+  const double v_span = std::max(0.0, max_v_persp - min_v_persp);
+  const double persp_part = std::clamp((h_span + v_span) / 0.35, 0.0, 1.0);
+  metrics.skew_progress = std::clamp(0.65 * persp_part + 0.35 * max_skew, 0.0, 1.0);
+  return metrics;
 }
 
 cv::Mat makePreview(
@@ -397,7 +587,7 @@ std::vector<Observation> detectObservations(
 {
   std::vector<Observation> observations;
   observations.reserve(paths.size());
-  const int detection_flags =
+  const int chessboard_flags =
     cv::CALIB_CB_NORMALIZE_IMAGE
     | cv::CALIB_CB_EXHAUSTIVE
     | cv::CALIB_CB_ACCURACY;
@@ -441,23 +631,40 @@ std::vector<Observation> detectObservations(
       cv::cvtColor(image, gray, cv::COLOR_BGRA2GRAY);
     }
 
-    observation.detected = cv::findChessboardCornersSB(
-      gray, options.pattern_size, observation.corners, detection_flags);
+    if (options.pattern_type == CalibrationPatternType::Checkerboard) {
+      observation.detected = cv::findChessboardCornersSB(
+        gray, options.pattern_size, observation.corners, chessboard_flags);
+    } else if (options.pattern_type == CalibrationPatternType::SymmetricCircles) {
+      observation.detected = cv::findCirclesGrid(
+        gray, options.pattern_size, observation.corners,
+        cv::CALIB_CB_SYMMETRIC_GRID | cv::CALIB_CB_CLUSTERING);
+    } else {
+      observation.detected = cv::findCirclesGrid(
+        gray, options.pattern_size, observation.corners,
+        cv::CALIB_CB_ASYMMETRIC_GRID | cv::CALIB_CB_CLUSTERING);
+    }
+
     if (!observation.detected) {
       std::ostringstream reason;
       reason << options.pattern_size.width << 'x'
-             << options.pattern_size.height
-             << " inner corners not found";
+             << options.pattern_size.height << ' '
+             << toString(options.pattern_type)
+             << " corners not found";
       observation.rejection_reason = reason.str();
     } else {
-      const cv::Scalar horizontal = cv::estimateChessboardSharpness(
-        gray, options.pattern_size, observation.corners, 0.8F, false);
-      const cv::Scalar vertical = cv::estimateChessboardSharpness(
-        gray, options.pattern_size, observation.corners, 0.8F, true);
-      observation.sharpness = std::max(horizontal[0], vertical[0]);
-      observation.contrast = std::min(
-        horizontal[2] - horizontal[1],
-        vertical[2] - vertical[1]);
+      if (options.pattern_type == CalibrationPatternType::Checkerboard) {
+        const cv::Scalar horizontal = cv::estimateChessboardSharpness(
+          gray, options.pattern_size, observation.corners, 0.8F, false);
+        const cv::Scalar vertical = cv::estimateChessboardSharpness(
+          gray, options.pattern_size, observation.corners, 0.8F, true);
+        observation.sharpness = std::max(horizontal[0], vertical[0]);
+        observation.contrast = std::min(
+          horizontal[2] - horizontal[1],
+          vertical[2] - vertical[1]);
+      } else {
+        estimateCircleGridQuality(
+          gray, observation.corners, observation.sharpness, observation.contrast);
+      }
       calculateGeometry(
         observation, options.pattern_size, image_size);
 
@@ -648,7 +855,11 @@ FitResult fitCalibration(
   const std::vector<std::size_t>& indices,
   const std::vector<cv::Point3f>& object_points,
   cv::Size image_size,
-  int flags)
+  int flags,
+  bool use_releasing_object = false,
+  int fixed_point_index = -1,
+  const cv::Mat& initial_camera_matrix = cv::Mat{},
+  const cv::Mat& initial_distortion = cv::Mat{})
 {
   std::vector<std::vector<cv::Point3f>> object_sets(
     indices.size(), object_points);
@@ -661,15 +872,76 @@ FitResult fitCalibration(
   FitResult result;
   cv::Mat extrinsic_std_deviations;
   cv::Mat per_view_errors;
-  result.rms = cv::calibrateCamera(
-    object_sets, image_sets, image_size,
-    result.camera_matrix, result.distortion_coefficients,
-    result.rotation_vectors, result.translation_vectors,
-    result.intrinsic_std_deviations,
-    extrinsic_std_deviations, per_view_errors,
-    flags,
-    {cv::TermCriteria::COUNT | cv::TermCriteria::EPS,
-     kCalibrationIterations, kCalibrationEpsilon});
+  const cv::TermCriteria criteria{
+    cv::TermCriteria::COUNT | cv::TermCriteria::EPS,
+    kCalibrationIterations, kCalibrationEpsilon};
+
+  if (use_releasing_object && fixed_point_index > 0
+      && fixed_point_index < static_cast<int>(object_points.size())) {
+    // Warm-start RO from the fast planar solution to avoid redundant dense LM steps.
+    cv::Mat init_K = initial_camera_matrix.clone();
+    cv::Mat init_D = initial_distortion.clone();
+    if (init_K.empty()) {
+      std::vector<cv::Mat> init_rvecs;
+      std::vector<cv::Mat> init_tvecs;
+      cv::calibrateCamera(
+        object_sets, image_sets, image_size,
+        init_K, init_D, init_rvecs, init_tvecs,
+        flags, criteria);
+    }
+    result.camera_matrix = init_K.clone();
+    result.distortion_coefficients = init_D.clone();
+
+    cv::Mat obj_points_std;
+    std::vector<cv::Point3f> new_object_points;
+    const cv::TermCriteria ro_criteria{
+      cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 60, 1e-9};
+    result.rms = cv::calibrateCameraRO(
+      object_sets, image_sets, image_size, fixed_point_index,
+      result.camera_matrix, result.distortion_coefficients,
+      result.rotation_vectors, result.translation_vectors,
+      new_object_points,
+      result.intrinsic_std_deviations,
+      extrinsic_std_deviations,
+      obj_points_std,
+      per_view_errors,
+      flags | cv::CALIB_USE_INTRINSIC_GUESS,
+      ro_criteria);
+    result.refined_object_points = std::move(new_object_points);
+    double max_dev = 0.0;
+    if (result.refined_object_points.size() == object_points.size()) {
+      for (std::size_t i = 0; i < object_points.size(); ++i) {
+        const cv::Point3f diff = result.refined_object_points[i] - object_points[i];
+        const double dist = std::sqrt(
+          static_cast<double>(diff.x) * diff.x
+          + static_cast<double>(diff.y) * diff.y
+          + static_cast<double>(diff.z) * diff.z);
+        if (std::isfinite(dist)) {
+          max_dev = std::max(max_dev, dist);
+        }
+      }
+    }
+    result.max_board_deviation = max_dev;
+  } else {
+    int effective_flags = flags;
+    if (!initial_camera_matrix.empty()) {
+      result.camera_matrix = initial_camera_matrix.clone();
+      if (!initial_distortion.empty()) {
+        result.distortion_coefficients = initial_distortion.clone();
+      }
+      effective_flags |= cv::CALIB_USE_INTRINSIC_GUESS;
+    }
+    result.rms = cv::calibrateCamera(
+      object_sets, image_sets, image_size,
+      result.camera_matrix, result.distortion_coefficients,
+      result.rotation_vectors, result.translation_vectors,
+      result.intrinsic_std_deviations,
+      extrinsic_std_deviations, per_view_errors,
+      effective_flags,
+      criteria);
+    result.refined_object_points = object_points;
+    result.max_board_deviation = 0.0;
+  }
 
   result.camera_matrix.convertTo(result.camera_matrix, CV_64FC1);
   result.distortion_coefficients =
@@ -771,7 +1043,11 @@ double calculateCrossValidationRms(
   const std::vector<std::size_t>& indices,
   const std::vector<cv::Point3f>& object_points,
   cv::Size image_size,
-  int flags)
+  int flags,
+  bool use_releasing_object = false,
+  int fixed_point_index = -1,
+  const cv::Mat& initial_camera_matrix = cv::Mat{},
+  const cv::Mat& initial_distortion = cv::Mat{})
 {
   constexpr std::size_t folds = 5;
   double total_squared_error = 0.0;
@@ -789,12 +1065,18 @@ double calculateCrossValidationRms(
     }
 
     const FitResult fit = fitCalibration(
-      observations, training, object_points, image_size, flags);
+      observations, training, object_points, image_size, flags,
+      use_releasing_object, fixed_point_index,
+      initial_camera_matrix, initial_distortion);
+    const auto& eval_object_points =
+      fit.refined_object_points.size() == object_points.size()
+      ? fit.refined_object_points
+      : object_points;
     for (const auto index : validation) {
       cv::Mat rotation_vector;
       cv::Mat translation_vector;
       if (!cv::solvePnP(
-            object_points, observations[index].corners,
+            eval_object_points, observations[index].corners,
             fit.camera_matrix, fit.distortion_coefficients,
             rotation_vector, translation_vector, false,
             cv::SOLVEPNP_ITERATIVE)) {
@@ -802,7 +1084,7 @@ double calculateCrossValidationRms(
       }
       std::vector<cv::Point2f> projected;
       cv::projectPoints(
-        object_points, rotation_vector, translation_vector,
+        eval_object_points, rotation_vector, translation_vector,
         fit.camera_matrix, fit.distortion_coefficients, projected);
       for (std::size_t point = 0; point < projected.size(); ++point) {
         const cv::Point2f difference =
@@ -827,6 +1109,39 @@ double matrixValue(const cv::Mat& matrix, std::size_t index)
     return 0.0;
   }
   return flattened.at<double>(0, static_cast<int>(index));
+}
+
+std::vector<DistortionSample> computeDistortionCurve(
+  cv::Size image_size,
+  const FitResult& fit)
+{
+  std::vector<DistortionSample> curve;
+  const double fx = fit.camera_matrix.at<double>(0, 0);
+  const double fy = fit.camera_matrix.at<double>(1, 1);
+  const double cx = fit.camera_matrix.at<double>(0, 2);
+  const double cy = fit.camera_matrix.at<double>(1, 2);
+  if (fx <= 0.0 || fy <= 0.0) {
+    return curve;
+  }
+  const double k1 = matrixValue(fit.distortion_coefficients, 0);
+  const double k2 = matrixValue(fit.distortion_coefficients, 1);
+  const double k3 = matrixValue(fit.distortion_coefficients, 4);
+
+  const double max_dx = std::max(cx, static_cast<double>(image_size.width) - cx);
+  const double max_dy = std::max(cy, static_cast<double>(image_size.height) - cy);
+  const double max_r_norm = std::hypot(max_dx / fx, max_dy / fy);
+  const double f_mean = 0.5 * (fx + fy);
+
+  constexpr int steps = 20;
+  curve.reserve(steps + 1);
+  for (int step = 0; step <= steps; ++step) {
+    const double frac = static_cast<double>(step) / steps;
+    const double r = frac * max_r_norm;
+    const double r2 = r * r;
+    const double radial_delta = r * r2 * (k1 + r2 * (k2 + r2 * k3));
+    curve.push_back({frac, radial_delta * f_mean});
+  }
+  return curve;
 }
 
 BootstrapResult calculateBootstrap(
@@ -1033,8 +1348,7 @@ std::vector<std::string> evaluateQuality(
   const FitResult& fit,
   cv::Size image_size,
   double cross_validation_rms,
-  const std::vector<Observation>& observations,
-  const std::vector<std::size_t>& active,
+  const CoverageMetrics& coverage,
   double per_view_p95,
   std::vector<std::string>& warnings)
 {
@@ -1092,40 +1406,39 @@ std::vector<std::string> evaluateQuality(
       "principal-point uncertainty exceeds 2 pixels");
   }
 
-  double min_x = 1.0;
-  double max_x = 0.0;
-  double min_y = 1.0;
-  double max_y = 0.0;
-  double min_area = std::numeric_limits<double>::infinity();
-  double max_area = 0.0;
-  for (const auto index : active) {
-    const auto& observation = observations[index];
-    min_x = std::min(min_x, observation.center_normalized.x);
-    max_x = std::max(max_x, observation.center_normalized.x);
-    min_y = std::min(min_y, observation.center_normalized.y);
-    max_y = std::max(max_y, observation.center_normalized.y);
-    min_area = std::min(min_area, observation.area_ratio);
-    max_area = std::max(max_area, observation.area_ratio);
-  }
-  if (max_x - min_x < 0.5 || max_y - min_y < 0.5) {
+  if (coverage.center_span_x < 0.5 || coverage.center_span_y < 0.5) {
     warnings.emplace_back(
-      "checkerboard center coverage spans less than half the image");
+      "target center coverage spans less than half the image");
   }
-  if (!std::isfinite(min_area)
-      || max_area / std::max(min_area, 1e-12) < 3.0) {
+  if (coverage.scale_ratio < 3.0) {
     warnings.emplace_back(
-      "checkerboard scale range is below 3x; add near and far views");
+      "target scale range is below 3x; add near and far views");
+  }
+  const int covered_corners =
+    static_cast<int>(coverage.corner_quadrants[0])
+    + static_cast<int>(coverage.corner_quadrants[1])
+    + static_cast<int>(coverage.corner_quadrants[2])
+    + static_cast<int>(coverage.corner_quadrants[3]);
+  if (covered_corners < 4) {
+    std::ostringstream message;
+    message << "only " << covered_corners
+            << "/4 outer image corners have detected target corners; "
+               "add edge/corner views to better constrain radial distortion";
+    warnings.push_back(message.str());
   }
   return failures;
 }
 
 std::string emitReportYaml(
   const CameraCalibratorOptions& options,
+  cv::Size image_size,
   const std::vector<Observation>& observations,
   const std::vector<std::size_t>& active,
   const FitResult& fit,
   const BootstrapResult& bootstrap,
+  const CoverageMetrics& coverage,
   const std::string& model,
+  double standard_rms,
   double four_parameter_cv,
   double five_parameter_cv,
   double selected_cv,
@@ -1136,21 +1449,37 @@ std::string emitReportYaml(
   const double mean_error = std::accumulate(
     fit.per_view_errors.begin(), fit.per_view_errors.end(), 0.0)
     / std::max<std::size_t>(fit.per_view_errors.size(), 1);
+
+  const double fx = fit.camera_matrix.at<double>(0, 0);
+  const double fy = fit.camera_matrix.at<double>(1, 1);
+  const double fov_x =
+    fx > 0.0 ? 2.0 * std::atan(image_size.width / (2.0 * fx)) * 180.0 / CV_PI : 0.0;
+  const double fov_y =
+    fy > 0.0 ? 2.0 * std::atan(image_size.height / (2.0 * fy)) * 180.0 / CV_PI : 0.0;
+  const double f_mean = 0.5 * (fx + fy);
+  const double fov_diag =
+    f_mean > 0.0
+    ? 2.0 * std::atan(std::hypot(image_size.width, image_size.height) / (2.0 * f_mean)) * 180.0 / CV_PI
+    : 0.0;
+  const auto distortion_curve = computeDistortionCurve(image_size, fit);
+
   YAML::Emitter output;
   output.SetDoublePrecision(15);
   output << YAML::BeginMap;
   output << YAML::Key << "input_directory"
          << YAML::Value << options.input_directory.string();
   output << YAML::Key << "pattern" << YAML::Value << YAML::BeginMap;
-  output << YAML::Key << "type" << YAML::Value << "checkerboard";
+  output << YAML::Key << "type" << YAML::Value << toString(options.pattern_type);
   output << YAML::Key << "inner_corners"
          << YAML::Value << YAML::Flow << YAML::BeginSeq
          << options.pattern_size.width << options.pattern_size.height
          << YAML::EndSeq;
-  output << YAML::Key << "squares"
-         << YAML::Value << YAML::Flow << YAML::BeginSeq
-         << options.pattern_size.width + 1
-         << options.pattern_size.height + 1 << YAML::EndSeq;
+  if (options.pattern_type == CalibrationPatternType::Checkerboard) {
+    output << YAML::Key << "squares"
+           << YAML::Value << YAML::Flow << YAML::BeginSeq
+           << options.pattern_size.width + 1
+           << options.pattern_size.height + 1 << YAML::EndSeq;
+  }
   output << YAML::Key << "square_size"
          << YAML::Value << options.square_size;
   output << YAML::EndMap;
@@ -1184,6 +1513,44 @@ std::string emitReportYaml(
   output << YAML::EndMap;
 
   output << YAML::Key << "model" << YAML::Value << model;
+  output << YAML::Key << "releasing_object" << YAML::Value << YAML::BeginMap;
+  output << YAML::Key << "enabled" << YAML::Value << options.use_releasing_object;
+  output << YAML::Key << "standard_rms_px" << YAML::Value << standard_rms;
+  output << YAML::Key << "ro_rms_px" << YAML::Value
+         << (options.use_releasing_object ? fit.rms : standard_rms);
+  output << YAML::Key << "max_board_deviation"
+         << YAML::Value << fit.max_board_deviation;
+  output << YAML::EndMap;
+
+  output << YAML::Key << "fov_deg" << YAML::Value << YAML::BeginMap;
+  output << YAML::Key << "horizontal" << YAML::Value << fov_x;
+  output << YAML::Key << "vertical" << YAML::Value << fov_y;
+  output << YAML::Key << "diagonal" << YAML::Value << fov_diag;
+  output << YAML::EndMap;
+
+  output << YAML::Key << "coverage" << YAML::Value << YAML::BeginMap;
+  output << YAML::Key << "x_progress" << YAML::Value << coverage.x_progress;
+  output << YAML::Key << "y_progress" << YAML::Value << coverage.y_progress;
+  output << YAML::Key << "size_progress" << YAML::Value << coverage.size_progress;
+  output << YAML::Key << "skew_progress" << YAML::Value << coverage.skew_progress;
+  output << YAML::Key << "center_span_x" << YAML::Value << coverage.center_span_x;
+  output << YAML::Key << "center_span_y" << YAML::Value << coverage.center_span_y;
+  output << YAML::Key << "min_area_ratio" << YAML::Value << coverage.min_area_ratio;
+  output << YAML::Key << "max_area_ratio" << YAML::Value << coverage.max_area_ratio;
+  output << YAML::Key << "scale_ratio" << YAML::Value << coverage.scale_ratio;
+  output << YAML::Key << "corner_quadrants" << YAML::Value << YAML::Flow << YAML::BeginSeq
+         << coverage.corner_quadrants[0] << coverage.corner_quadrants[1]
+         << coverage.corner_quadrants[2] << coverage.corner_quadrants[3]
+         << YAML::EndSeq;
+  output << YAML::Key << "grid_cols" << YAML::Value << coverage.grid_cols;
+  output << YAML::Key << "grid_rows" << YAML::Value << coverage.grid_rows;
+  output << YAML::Key << "grid_counts" << YAML::Value << YAML::Flow << YAML::BeginSeq;
+  for (const int count : coverage.grid_counts) {
+    output << count;
+  }
+  output << YAML::EndSeq;
+  output << YAML::EndMap;
+
   output << YAML::Key << "errors_px" << YAML::Value << YAML::BeginMap;
   output << YAML::Key << "rms" << YAML::Value << fit.rms;
   output << YAML::Key << "mean_per_view"
@@ -1205,6 +1572,15 @@ std::string emitReportYaml(
   output << YAML::Key << "cross_validation_free_k3"
          << YAML::Value << five_parameter_cv;
   output << YAML::EndMap;
+
+  output << YAML::Key << "distortion_curve" << YAML::Value << YAML::BeginSeq;
+  for (const auto& sample : distortion_curve) {
+    output << YAML::Flow << YAML::BeginMap
+           << YAML::Key << "r_norm" << YAML::Value << sample.r_norm
+           << YAML::Key << "dr_px" << YAML::Value << sample.dr_px
+           << YAML::EndMap;
+  }
+  output << YAML::EndSeq;
 
   output << YAML::Key << "analytic_intrinsic_std_deviations"
          << YAML::Value << YAML::Flow << YAML::BeginSeq;
@@ -1265,6 +1641,12 @@ std::string emitReportYaml(
              << YAML::Value << observation.contrast;
       output << YAML::Key << "board_area_ratio"
              << YAML::Value << observation.area_ratio;
+      output << YAML::Key << "center_x_norm"
+             << YAML::Value << observation.center_normalized.x;
+      output << YAML::Key << "center_y_norm"
+             << YAML::Value << observation.center_normalized.y;
+      output << YAML::Key << "skew"
+             << YAML::Value << observation.skew;
     }
     if (std::isfinite(observation.reprojection_error)) {
       output << YAML::Key << "reprojection_error_px"
@@ -1298,7 +1680,8 @@ void writeCoverageImage(
   const std::filesystem::path& output_directory,
   cv::Size source_size,
   const std::vector<Observation>& observations,
-  const std::vector<std::size_t>& active)
+  const std::vector<std::size_t>& active,
+  const CoverageMetrics& coverage)
 {
   constexpr int canvas_width = 1000;
   constexpr int margin = 60;
@@ -1308,7 +1691,32 @@ void writeCoverageImage(
     static_cast<int>(std::lround(
       source_size.height * scale)) + 2 * margin;
   cv::Mat canvas(
-    canvas_height, canvas_width, CV_8UC3, cv::Scalar{25, 25, 25});
+    canvas_height, canvas_width, CV_8UC3, cv::Scalar{20, 22, 24});
+
+  // Draw 6x4 corner density heatmap cells underneath.
+  const int plot_w = canvas_width - 2 * margin;
+  const int plot_h = canvas_height - 2 * margin;
+  const int max_cell = std::max(
+    1,
+    *std::max_element(coverage.grid_counts.begin(), coverage.grid_counts.end()));
+  for (int row = 0; row < coverage.grid_rows; ++row) {
+    for (int col = 0; col < coverage.grid_cols; ++col) {
+      const int count = coverage.grid_counts[
+        static_cast<std::size_t>(row * coverage.grid_cols + col)];
+      const double ratio = static_cast<double>(count) / max_cell;
+      const int x0 = margin + col * plot_w / coverage.grid_cols;
+      const int y0 = margin + row * plot_h / coverage.grid_rows;
+      const int x1 = margin + (col + 1) * plot_w / coverage.grid_cols;
+      const int y1 = margin + (row + 1) * plot_h / coverage.grid_rows;
+      const cv::Scalar fill{
+        static_cast<double>(22 + static_cast<int>(ratio * 45)),
+        static_cast<double>(26 + static_cast<int>(ratio * 85)),
+        static_cast<double>(24 + static_cast<int>(ratio * 35))};
+      cv::rectangle(canvas, {x0, y0}, {x1, y1}, fill, cv::FILLED);
+      cv::rectangle(canvas, {x0, y0}, {x1, y1}, cv::Scalar{45, 50, 52}, 1);
+    }
+  }
+
   cv::rectangle(
     canvas,
     {margin, margin},
@@ -1319,26 +1727,120 @@ void writeCoverageImage(
     const auto& observation = observations[index];
     const cv::Point center{
       margin + static_cast<int>(
-        std::lround(
-          observation.center_normalized.x
-          * (canvas_width - 2 * margin))),
+        std::lround(observation.center_normalized.x * plot_w)),
       margin + static_cast<int>(
-        std::lround(
-          observation.center_normalized.y
-          * (canvas_height - 2 * margin)))};
+        std::lround(observation.center_normalized.y * plot_h))};
     const int radius = std::clamp(
       static_cast<int>(
         std::lround(std::sqrt(observation.area_ratio) * 45.0)),
       3, 14);
-    cv::circle(canvas, center, radius, cv::Scalar{40, 220, 40}, 2);
+    cv::circle(canvas, center, radius, cv::Scalar{99, 196, 155}, 2, cv::LINE_AA);
   }
+  std::ostringstream title;
+  title << "Coverage Heatmap & Board Centers  |  X:"
+        << static_cast<int>(std::lround(coverage.x_progress * 100.0))
+        << "% Y:" << static_cast<int>(std::lround(coverage.y_progress * 100.0))
+        << "% Size:" << static_cast<int>(std::lround(coverage.size_progress * 100.0))
+        << "% Skew:" << static_cast<int>(std::lround(coverage.skew_progress * 100.0)) << '%';
   cv::putText(
-    canvas, "Selected checkerboard centers and relative scales",
-    {margin, 35}, cv::FONT_HERSHEY_SIMPLEX, 0.75,
-    cv::Scalar{230, 230, 230}, 2, cv::LINE_AA);
+    canvas, title.str(),
+    {margin, 36}, cv::FONT_HERSHEY_SIMPLEX, 0.65,
+    cv::Scalar{230, 234, 232}, 2, cv::LINE_AA);
   if (!cv::imwrite(
         (output_directory / "coverage.png").string(), canvas)) {
     throw std::runtime_error("failed to write coverage diagnostic");
+  }
+}
+
+void writeResidualFieldImage(
+  const std::filesystem::path& output_directory,
+  cv::Size source_size,
+  const std::vector<Observation>& observations,
+  const std::vector<std::size_t>& active,
+  const FitResult& fit,
+  const std::vector<cv::Point3f>& object_points)
+{
+  constexpr int canvas_width = 1000;
+  constexpr int margin = 60;
+  const double scale =
+    static_cast<double>(canvas_width - 2 * margin) / source_size.width;
+  const int canvas_height =
+    static_cast<int>(std::lround(source_size.height * scale)) + 2 * margin;
+  cv::Mat canvas(
+    canvas_height, canvas_width, CV_8UC3, cv::Scalar{18, 20, 22});
+  cv::rectangle(
+    canvas,
+    {margin, margin},
+    {canvas_width - margin, canvas_height - margin},
+    cv::Scalar{160, 165, 168}, 2);
+
+  // Draw principal point crosshair.
+  const cv::Point pp{
+    margin + static_cast<int>(std::lround(fit.camera_matrix.at<double>(0, 2) * scale)),
+    margin + static_cast<int>(std::lround(fit.camera_matrix.at<double>(1, 2) * scale))};
+  cv::drawMarker(
+    canvas, pp, cv::Scalar{74, 163, 214}, cv::MARKER_CROSS, 18, 1, cv::LINE_AA);
+
+  const auto& points_3d =
+    fit.refined_object_points.size() == object_points.size()
+    ? fit.refined_object_points
+    : object_points;
+  constexpr double kVectorGain = 60.0;
+
+  for (std::size_t local = 0;
+       local < active.size() && local < fit.rotation_vectors.size();
+       ++local) {
+    const auto& obs = observations[active[local]];
+    std::vector<cv::Point2f> projected;
+    cv::projectPoints(
+      points_3d,
+      fit.rotation_vectors[local],
+      fit.translation_vectors[local],
+      fit.camera_matrix,
+      fit.distortion_coefficients,
+      projected);
+    if (projected.size() != obs.corners.size()) {
+      continue;
+    }
+    for (std::size_t k = 0; k < projected.size(); ++k) {
+      const double dx = static_cast<double>(obs.corners[k].x - projected[k].x);
+      const double dy = static_cast<double>(obs.corners[k].y - projected[k].y);
+      const double err = std::hypot(dx, dy);
+      const cv::Point start{
+        margin + static_cast<int>(std::lround(obs.corners[k].x * scale)),
+        margin + static_cast<int>(std::lround(obs.corners[k].y * scale))};
+      const cv::Point end{
+        margin + static_cast<int>(std::lround((obs.corners[k].x + dx * kVectorGain) * scale)),
+        margin + static_cast<int>(std::lround((obs.corners[k].y + dy * kVectorGain) * scale))};
+      const double t = std::clamp(err / 0.35, 0.0, 1.0);
+      // Green (low) -> Amber (mid) -> Red (high) in BGR.
+      const cv::Scalar color{
+        static_cast<double>(155.0 * (1.0 - t) + 88.0 * t),
+        static_cast<double>(196.0 * (1.0 - t) + 102.0 * t),
+        static_cast<double>(99.0 * (1.0 - t) + 223.0 * t)};
+      cv::line(canvas, start, end, color, 1, cv::LINE_AA);
+    }
+  }
+
+  // Reference scale bar for 0.25 px residual.
+  const int bar_len = std::max(8, static_cast<int>(std::lround(0.25 * kVectorGain * scale)));
+  const cv::Point bar_p0{canvas_width - margin - bar_len - 10, 32};
+  const cv::Point bar_p1{bar_p0.x + bar_len, 32};
+  cv::line(canvas, bar_p0, bar_p1, cv::Scalar{74, 163, 214}, 2, cv::LINE_AA);
+  cv::putText(
+    canvas, "0.25 px", {bar_p0.x - 68, 37},
+    cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar{210, 214, 212}, 1, cv::LINE_AA);
+
+  std::ostringstream title;
+  title << "Reprojection Residual Vector Field (60x magnified, RMS="
+        << std::fixed << std::setprecision(4) << fit.rms << " px)";
+  cv::putText(
+    canvas, title.str(), {margin, 36},
+    cv::FONT_HERSHEY_SIMPLEX, 0.65,
+    cv::Scalar{230, 234, 232}, 2, cv::LINE_AA);
+  if (!cv::imwrite(
+        (output_directory / "residual_field.png").string(), canvas)) {
+    throw std::runtime_error("failed to write residual-field diagnostic");
   }
 }
 
@@ -1349,7 +1851,7 @@ void writeErrorChart(
   constexpr int width = 1100;
   constexpr int height = 520;
   constexpr int margin = 60;
-  cv::Mat chart(height, width, CV_8UC3, cv::Scalar{25, 25, 25});
+  cv::Mat chart(height, width, CV_8UC3, cv::Scalar{20, 22, 24});
   const double maximum = std::max(
     kMaxPerViewP95,
     *std::max_element(
@@ -1371,14 +1873,14 @@ void writeErrorChart(
         std::lround(fit.per_view_errors[index] / maximum * plot_height));
     cv::rectangle(
       chart, {x0, y}, {std::max(x0 + 1, x1), height - margin},
-      cv::Scalar{60, 190, 80}, cv::FILLED);
+      cv::Scalar{155, 196, 99}, cv::FILLED);
   }
   const int p95_line = height - margin
     - static_cast<int>(
       std::lround(kMaxPerViewP95 / maximum * plot_height));
   cv::line(
     chart, {margin, p95_line}, {width - margin, p95_line},
-    cv::Scalar{60, 60, 230}, 2);
+    cv::Scalar{88, 102, 223}, 2);
   cv::rectangle(
     chart, {margin, margin}, {width - margin, height - margin},
     cv::Scalar{180, 180, 180}, 2);
@@ -1454,6 +1956,128 @@ void writeUndistortedPreviews(
 
 }  // namespace
 
+std::string toString(CalibrationPatternType pattern)
+{
+  switch (pattern) {
+    case CalibrationPatternType::Checkerboard:
+      return "checkerboard";
+    case CalibrationPatternType::SymmetricCircles:
+      return "symmetric_circles";
+    case CalibrationPatternType::AsymmetricCircles:
+      return "asymmetric_circles";
+  }
+  return "checkerboard";
+}
+
+CalibrationPatternType parseCalibrationPatternType(const std::string& text)
+{
+  const std::string lower = lowerCase(text);
+  if (lower == "checkerboard" || lower == "chessboard") {
+    return CalibrationPatternType::Checkerboard;
+  }
+  if (lower == "symmetric_circles" || lower == "circles") {
+    return CalibrationPatternType::SymmetricCircles;
+  }
+  if (lower == "asymmetric_circles" || lower == "acircles") {
+    return CalibrationPatternType::AsymmetricCircles;
+  }
+  throw std::invalid_argument("unsupported calibration pattern type: " + text);
+}
+
+DatasetScanResult scanCalibrationImages(
+  const CameraCalibratorOptions& options)
+{
+  validateCommonOptions(options);
+  const auto image_paths = discoverImages(options.input_directory);
+  cv::Size image_size;
+  const std::vector<Observation> observations =
+    detectObservations(image_paths, options, image_size);
+
+  std::vector<std::size_t> quality_indices;
+  std::size_t detected_count = 0;
+  DatasetScanResult scan;
+  scan.image_size = image_size;
+  scan.discovered_images = observations.size();
+  scan.images.reserve(observations.size());
+
+  for (std::size_t i = 0; i < observations.size(); ++i) {
+    const auto& obs = observations[i];
+    if (obs.detected) ++detected_count;
+    if (obs.quality_passed) quality_indices.push_back(i);
+
+    ScannedImageInfo info;
+    info.path = obs.path;
+    info.detected = obs.detected;
+    info.quality_passed = obs.quality_passed;
+    info.sharpness = finiteOrZero(obs.sharpness);
+    info.contrast = finiteOrZero(obs.contrast);
+    info.board_area_ratio = finiteOrZero(obs.area_ratio);
+    info.center_x_norm = finiteOrZero(obs.center_normalized.x);
+    info.center_y_norm = finiteOrZero(obs.center_normalized.y);
+    info.skew = finiteOrZero(obs.skew);
+    info.rejection_reason = obs.rejection_reason;
+    scan.images.push_back(std::move(info));
+  }
+
+  scan.detected_images = detected_count;
+  scan.quality_images = quality_indices.size();
+  scan.coverage = computeCoverageMetrics(observations, quality_indices, image_size);
+  return scan;
+}
+
+std::string formatScanResultJson(const DatasetScanResult& scan)
+{
+  std::ostringstream out;
+  out << std::fixed << std::setprecision(6);
+  out << '{';
+  out << "\"image_width\":" << scan.image_size.width << ','
+      << "\"image_height\":" << scan.image_size.height << ','
+      << "\"discovered\":" << scan.discovered_images << ','
+      << "\"detected\":" << scan.detected_images << ','
+      << "\"quality_passed\":" << scan.quality_images << ',';
+  out << "\"coverage\":{"
+      << "\"x_progress\":" << finiteOrZero(scan.coverage.x_progress) << ','
+      << "\"y_progress\":" << finiteOrZero(scan.coverage.y_progress) << ','
+      << "\"size_progress\":" << finiteOrZero(scan.coverage.size_progress) << ','
+      << "\"skew_progress\":" << finiteOrZero(scan.coverage.skew_progress) << ','
+      << "\"center_span_x\":" << finiteOrZero(scan.coverage.center_span_x) << ','
+      << "\"center_span_y\":" << finiteOrZero(scan.coverage.center_span_y) << ','
+      << "\"min_area_ratio\":" << finiteOrZero(scan.coverage.min_area_ratio) << ','
+      << "\"max_area_ratio\":" << finiteOrZero(scan.coverage.max_area_ratio) << ','
+      << "\"scale_ratio\":" << finiteOrZero(scan.coverage.scale_ratio) << ','
+      << "\"corner_quadrants\":["
+      << (scan.coverage.corner_quadrants[0] ? "true" : "false") << ','
+      << (scan.coverage.corner_quadrants[1] ? "true" : "false") << ','
+      << (scan.coverage.corner_quadrants[2] ? "true" : "false") << ','
+      << (scan.coverage.corner_quadrants[3] ? "true" : "false") << "],"
+      << "\"grid_cols\":" << scan.coverage.grid_cols << ','
+      << "\"grid_rows\":" << scan.coverage.grid_rows << ','
+      << "\"grid_counts\":[";
+  for (std::size_t i = 0; i < scan.coverage.grid_counts.size(); ++i) {
+    if (i > 0) out << ',';
+    out << scan.coverage.grid_counts[i];
+  }
+  out << "]},";
+  out << "\"images\":[";
+  for (std::size_t i = 0; i < scan.images.size(); ++i) {
+    const auto& item = scan.images[i];
+    if (i > 0) out << ',';
+    out << '{'
+        << "\"file\":\"" << escapeJson(item.path.filename().string()) << "\","
+        << "\"detected\":" << (item.detected ? "true" : "false") << ','
+        << "\"quality_passed\":" << (item.quality_passed ? "true" : "false") << ','
+        << "\"sharpness\":" << finiteOrZero(item.sharpness) << ','
+        << "\"contrast\":" << finiteOrZero(item.contrast) << ','
+        << "\"board_area_ratio\":" << finiteOrZero(item.board_area_ratio) << ','
+        << "\"center_x_norm\":" << finiteOrZero(item.center_x_norm) << ','
+        << "\"center_y_norm\":" << finiteOrZero(item.center_y_norm) << ','
+        << "\"skew\":" << finiteOrZero(item.skew) << ','
+        << "\"reason\":\"" << escapeJson(item.rejection_reason) << "\"}";
+  }
+  out << "]}";
+  return out.str();
+}
+
 CameraCalibratorResult calibrateCameraImages(
   const CameraCalibratorOptions& options)
 {
@@ -1464,7 +2088,8 @@ CameraCalibratorResult calibrateCameraImages(
     message << "found " << image_paths.size()
             << " image files; detecting "
             << options.pattern_size.width << 'x'
-            << options.pattern_size.height << " inner corners";
+            << options.pattern_size.height << ' '
+            << toString(options.pattern_type) << " points";
     options.progress(message.str());
   }
 
@@ -1493,7 +2118,7 @@ CameraCalibratorResult calibrateCameraImages(
   if (quality_count < options.min_views) {
     std::ostringstream message;
     message << "only " << quality_count
-            << " images passed checkerboard quality checks; at least "
+            << " images passed quality checks; at least "
             << options.min_views << " are required";
     throw std::runtime_error(message.str());
   }
@@ -1508,7 +2133,7 @@ CameraCalibratorResult calibrateCameraImages(
       + " diverse views; rejecting reprojection outliers");
   }
   const auto object_points =
-    makeObjectPoints(options.pattern_size, options.square_size);
+    makeObjectPoints(options.pattern_type, options.pattern_size, options.square_size);
   selected = rejectReprojectionOutliers(
     observations, std::move(selected), object_points,
     image_size, options.min_views);
@@ -1516,26 +2141,38 @@ CameraCalibratorResult calibrateCameraImages(
     throw std::runtime_error(
       "reprojection outlier rejection left too few calibration views");
   }
+
+  const CoverageMetrics coverage =
+    computeCoverageMetrics(observations, selected, image_size);
   if (options.progress) {
-    options.progress(
-      "using " + std::to_string(selected.size())
-      + " views after robust rejection; fitting distortion models");
+    std::ostringstream message;
+    message << "using " << selected.size()
+            << " views after robust rejection (coverage X="
+            << static_cast<int>(std::lround(coverage.x_progress * 100.0))
+            << "% Y=" << static_cast<int>(std::lround(coverage.y_progress * 100.0))
+            << "% Size=" << static_cast<int>(std::lround(coverage.size_progress * 100.0))
+            << "% Skew=" << static_cast<int>(std::lround(coverage.skew_progress * 100.0))
+            << "%); fitting distortion models";
+    options.progress(message.str());
   }
 
+  const int fixed_point_index = options.pattern_size.width - 1;
   const FitResult fixed_k3 = fitCalibration(
     observations, selected, object_points, image_size,
-    cv::CALIB_FIX_K3);
+    cv::CALIB_FIX_K3, false, -1);
   const FitResult free_k3 = fitCalibration(
-    observations, selected, object_points, image_size, 0);
+    observations, selected, object_points, image_size,
+    0, false, -1);
   if (options.progress) {
     options.progress(
       "running five-fold cross-validation for fixed/free k3");
   }
   const double fixed_k3_cv = calculateCrossValidationRms(
     observations, selected, object_points, image_size,
-    cv::CALIB_FIX_K3);
+    cv::CALIB_FIX_K3, false, -1);
   const double free_k3_cv = calculateCrossValidationRms(
-    observations, selected, object_points, image_size, 0);
+    observations, selected, object_points, image_size,
+    0, false, -1);
   const double k3 = matrixValue(free_k3.distortion_coefficients, 4);
   const double k3_std =
     matrixValue(free_k3.intrinsic_std_deviations, 8);
@@ -1547,18 +2184,44 @@ CameraCalibratorResult calibrateCameraImages(
     && free_k3_cv
        <= fixed_k3_cv * (1.0 - kModelImprovementRatio);
   const bool use_free_k3 = k3_stable && free_k3_improves;
-  FitResult final_fit = use_free_k3 ? free_k3 : fixed_k3;
   const int final_flags =
     use_free_k3 ? 0 : cv::CALIB_FIX_K3;
+  const double standard_rms = use_free_k3 ? free_k3.rms : fixed_k3.rms;
+  FitResult final_fit = use_free_k3 ? free_k3 : fixed_k3;
+  double selected_cv = use_free_k3 ? free_k3_cv : fixed_k3_cv;
+  if (options.use_releasing_object) {
+    if (options.progress) {
+      options.progress(
+        "refining intrinsics and board geometry with Releasing-Object (calibrateCameraRO)");
+    }
+    const cv::Mat warm_K = final_fit.camera_matrix.clone();
+    const cv::Mat warm_D = final_fit.distortion_coefficients.clone();
+    final_fit = fitCalibration(
+      observations, selected, object_points, image_size,
+      final_flags, true, fixed_point_index, warm_K, warm_D);
+    // Evaluate 5-fold cross-validation using the RO-refined board geometry
+    // (supplying the planar intrinsic guess since refined points are non-planar).
+    const auto& ro_points =
+      final_fit.refined_object_points.size() == object_points.size()
+      ? final_fit.refined_object_points
+      : object_points;
+    selected_cv = calculateCrossValidationRms(
+      observations, selected, ro_points, image_size,
+      final_flags, false, -1, warm_K, warm_D);
+  }
   const std::string model =
-    use_free_k3 ? "brown_conrady_5" : "brown_conrady_4_fixed_k3";
-  const double selected_cv =
-    use_free_k3 ? free_k3_cv : fixed_k3_cv;
+    use_free_k3
+      ? (options.use_releasing_object ? "brown_conrady_5_ro" : "brown_conrady_5")
+      : (options.use_releasing_object ? "brown_conrady_4_fixed_k3_ro" : "brown_conrady_4_fixed_k3");
   if (options.progress) {
     std::ostringstream message;
     message << "selected " << model << "; RMS "
             << final_fit.rms << " px, cross-validation "
             << selected_cv << " px";
+    if (options.use_releasing_object) {
+      message << ", standard RMS " << standard_rms
+              << " px, max board deviation " << final_fit.max_board_deviation;
+    }
     options.progress(message.str());
   }
 
@@ -1589,7 +2252,7 @@ CameraCalibratorResult calibrateCameraImages(
   const double p95 = quantile(final_fit.per_view_errors, 0.95);
   const std::vector<std::string> failures = evaluateQuality(
     final_fit, image_size, selected_cv,
-    observations, selected, p95, warnings);
+    coverage, p95, warnings);
 
   const auto output_directory =
     createUniqueOutputDirectory(options.output_root);
@@ -1604,13 +2267,14 @@ CameraCalibratorResult calibrateCameraImages(
   writeTextFileAtomic(
     output_directory / "report.yaml",
     emitReportYaml(
-      options, observations, selected, final_fit, bootstrap,
-      model, fixed_k3_cv, free_k3_cv, selected_cv,
-      initially_selected,
-      warnings, failures));
+      options, image_size, observations, selected, final_fit, bootstrap,
+      coverage, model, standard_rms, fixed_k3_cv, free_k3_cv, selected_cv,
+      initially_selected, warnings, failures));
   writeUsedImages(output_directory, observations, selected);
   writeCoverageImage(
-    output_directory, image_size, observations, selected);
+    output_directory, image_size, observations, selected, coverage);
+  writeResidualFieldImage(
+    output_directory, image_size, observations, selected, final_fit, object_points);
   writeErrorChart(output_directory, final_fit);
   writeUndistortedPreviews(
     output_directory, observations, selected, final_fit);
@@ -1630,6 +2294,10 @@ CameraCalibratorResult calibrateCameraImages(
   result.rms = final_fit.rms;
   result.cross_validation_rms = selected_cv;
   result.per_view_p95 = p95;
+  result.standard_rms = standard_rms;
+  result.max_board_deviation = final_fit.max_board_deviation;
+  result.used_releasing_object = options.use_releasing_object;
+  result.coverage = coverage;
   result.quality_passed = failures.empty();
   result.warnings = std::move(warnings);
   return result;

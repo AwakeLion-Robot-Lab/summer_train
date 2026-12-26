@@ -59,6 +59,12 @@ option("use_tensorrt")
     set_description("Enable the optional TensorRT/CUDA inference backend")
 option_end()
 
+option("nn_deployment_root")
+    set_default("")
+    set_showmenu(true)
+    set_description("Path to 26_NNDeployment_Lib_and_Detection_Models for RuneModel")
+option_end()
+
 option("tensorrt_root")
     set_default("")
     set_showmenu(true)
@@ -90,6 +96,34 @@ target("newvision")
     set_kind("static")
     add_deps("vision_tools_recording", "vision_tools_web_ipc", {public = true})
     add_files("src/**/*.cpp")
+    local nn_deployment_root = get_config("nn_deployment_root")
+    if nn_deployment_root and nn_deployment_root ~= "" then
+        if not has_config("use_openvino") then
+            raise("RuneModel requires --use_openvino=y")
+        end
+        nn_deployment_root = path.absolute(nn_deployment_root)
+        local nn_lib = path.join(nn_deployment_root, "src/core/algorithm/NNdeployment")
+        if not os.isfile(path.join(nn_lib, "interface/network_deployment_interface.hpp")) then
+            raise("nn_deployment_root does not contain the NNdeployment library")
+        end
+        add_files(
+            path.join(nn_lib, "interface/network_deployment_interface.cpp"),
+            path.join(nn_lib, "src/network_deployment_lib.cpp"),
+            path.join(nn_lib, "src/preprocess/network_preprocess.cpp"),
+            path.join(nn_lib, "src/postprocess/network_postprocess.cpp"),
+            path.join(nn_lib, "src/inference/network_deployment_openvino.cpp"),
+            path.join(nn_lib, "src/performance/network_performance.cpp"))
+        add_includedirs(
+            path.join(nn_lib, "interface"),
+            path.join(nn_lib, "inc"),
+            path.join(nn_lib, "inc/preprocess"),
+            path.join(nn_lib, "inc/postprocess"),
+            path.join(nn_lib, "inc/inference"),
+            path.join(nn_lib, "inc/performance"))
+        add_defines("NNDEPLOYMENT_WITH_OPENVINO=1", "NNDEPLOYMENT_WITH_TENSORRT=0")
+        add_defines("NEWVISION_HAS_NNDEPLOYMENT_RUNE=1", {public = true})
+        add_defines('NEWVISION_NNDEPLOYMENT_ROOT="' .. nn_deployment_root .. '"')
+    end
     add_files("tools/camera_sdk/hikrobot/hikrobot.cpp")
     add_files("tools/camera_sdk/mindvision/mindvision.cpp")
     add_files("tools/serial/src/serial.cc")
@@ -269,6 +303,14 @@ target("camera_calibrator")
     add_deps("vision_tools_calibration")
 target_end()
 
+target("hand_eye_calibrator")
+    set_kind("binary")
+    set_default(false)
+    set_rundir("$(projectdir)")
+    add_files("modules/vision_tools/examples/calibrate_hand_eye.cpp")
+    add_deps("vision_tools_calibration")
+target_end()
+
 -- 与硬件主循环共用完整 L2-L5，仅把 RuntimeIo 切到 Talos 共享内存后端。
 target("talos_auto_aim")
     set_kind("binary")
@@ -298,6 +340,10 @@ target_end()
 -- ---------------------------------------------------------------------------
 
 local standalone_tests = {
+    capture_pose_queue_smoke = {
+        includes = {".", "/usr/include/eigen3"},
+        opencv   = {"opencv_core"},
+    },
     logger_smoke = {
         files    = {"src/l6_telemetry/logger.cpp"},
         includes = {"include", "tools/logger/include", "tools/logger/include/3rdparty"},

@@ -10,10 +10,12 @@ void drawOverlay(cv::Mat& image,
                  const L4Planning::Buff::Plan& plan)
 {
   if (image.empty()) return;
-  constexpr const char* labels[] = {"BR", "BW", "RR", "RW"};
+  constexpr const char* labels[] = {"inactive", "small active", "big active"};
   for (const auto& detection : detections.model_detections) {
     cv::rectangle(image, detection.box, cv::Scalar{255, 200, 0}, 1);
-    cv::putText(image, cv::format("%s %.2f", labels[detection.class_id], detection.confidence),
+    const char* label = detection.class_id >= 0 && detection.class_id < 3
+      ? labels[detection.class_id] : "unknown";
+    cv::putText(image, cv::format("%s %.2f", label, detection.confidence),
                 detection.box.tl(), cv::FONT_HERSHEY_SIMPLEX, 0.5,
                 cv::Scalar{255, 200, 0}, 1);
     for (const auto& point : detection.keypoints) {
